@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="https://nodejs.org"><img alt="Node.js" src="https://img.shields.io/badge/Node.js-20%2B-339933?logo=nodedotjs&logoColor=white"></a>
-  <a href="https://github.com/TSCSAM/opencode-chat/releases"><img alt="Version" src="https://img.shields.io/badge/version-1.14.1-blue"></a>
+  <a href="https://github.com/TSCSAM-DEV/opencode-chat/releases"><img alt="Version" src="https://img.shields.io/badge/version-1.14.1-blue"></a>
   <a href="https://opencode.ai"><img alt="OpenCode" src="https://img.shields.io/badge/OpenCode-v2-4B74E1"></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey">
 </p>
@@ -82,7 +82,7 @@ See [`docs/CHANGELOG.md`](docs/CHANGELOG.md) for the full history since v1.1.0.
 ### From a release archive
 
 Download the latest `opencode-chat-v1.14.1-source.zip` from
-[Releases](https://github.com/TSCSAM/opencode-chat/releases/latest), extract it and run:
+[Releases](https://github.com/TSCSAM-DEV/opencode-chat/releases/latest), extract it and run:
 
 ```text
 Start OpenCode Chat.cmd
@@ -156,7 +156,7 @@ notices and `app/server/psiphon/LICENSE`.
 
 ### شروع سریع
 
-آخرین بستهٔ سورس را از صفحهٔ [Releases](https://github.com/TSCSAM/opencode-chat/releases/latest)
+آخرین بستهٔ سورس را از صفحهٔ [Releases](https://github.com/TSCSAM-DEV/opencode-chat/releases/latest)
 دانلود کنید، از حالت فشرده خارج کنید و `Start OpenCode Chat.cmd` را اجرا کنید. اولین اجرا
 وابستگی‌ها را نصب، برنامه را بیلد و موتور را در پس‌زمینه اجرا می‌کند. برای خاموش‌کردن کامل،
 از دکمهٔ **Exit** در پنل استفاده کنید.
