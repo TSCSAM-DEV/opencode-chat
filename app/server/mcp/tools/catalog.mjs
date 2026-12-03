@@ -167,7 +167,12 @@ export const catalogTool = {
             sqlite = true
           } catch {}
           const status = {
-            chrome: await whichAsync("chrome").catch(() => null) || "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+            chrome:
+              (await whichAsync("google-chrome").catch(() => null)) ||
+              (await whichAsync("chromium").catch(() => null)) ||
+              (await whichAsync("chromium-browser").catch(() => null)) ||
+              (await whichAsync("chrome").catch(() => null)) ||
+              "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
             python: await whichAsync("python"),
             git: await whichAsync("git"),
             docker: await whichAsync("docker"),

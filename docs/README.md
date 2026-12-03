@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="https://nodejs.org"><img alt="Node.js" src="https://img.shields.io/badge/Node.js-20%2B-339933?logo=nodedotjs&logoColor=white"></a>
-  <a href="https://github.com/TSCSAM-DEV/opencode-chat/releases"><img alt="Version" src="https://img.shields.io/badge/version-1.14.1-blue"></a>
+  <a href="https://github.com/TSCSAM-DEV/opencode-chat/releases"><img alt="Version" src="https://img.shields.io/badge/version-1.15.0-blue"></a>
   <a href="https://opencode.ai"><img alt="OpenCode" src="https://img.shields.io/badge/OpenCode-v2-4B74E1"></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey">
 </p>
@@ -67,9 +67,9 @@ or **Settings → General → Language** to switch. The choice is saved in `loca
 
 - **Node.js 20+** (Node.js 22.5+ is recommended; the SQLite tool uses the built-in
   `node:sqlite` module)
-- **OpenCode engine** — `npm install -g opencode-ai`
+- **OpenCode engine** — `npm install -g @opencode/cli`
 - A modern browser (Chrome, Edge or Firefox; automated tests need Chrome)
-- Windows 10/11 for the double-click launcher; `npm run start` on Linux and macOS
+- Windows, Linux or macOS for the double-click launcher (`Start OpenCode Chat.cmd` or `Start-OpenCode-Chat.sh`)
 
 ## Project layout
 
@@ -78,6 +78,7 @@ The launcher and README are the only files at the top level; everything else liv
 ```text
 README.md                 ← GitHub landing page (repository only)
 Start OpenCode Chat.cmd   ← double-click launcher (Windows)
+Start-OpenCode-Chat.sh    ← double-click launcher (Linux / macOS)
 app/                      ← frontend, local server, tests, tools, data and build
   src/                    ← App, main and env types
     components/           ← chat UI, settings, editor, sidebar, pickers
@@ -97,29 +98,29 @@ release/                  ← generated source archives (not in source archives)
 .github/                  ← CI and release workflows (repository only)
 ```
 
-The release zip contains only `Start OpenCode Chat.cmd`, `LICENSE` and `app/`.
-Documentation and screenshots stay in this repository, and repository-only files such as
-`.github/` workflows are not shipped to users.
+Each release archive contains one launcher, `LICENSE` and `app/`. Documentation and
+screenshots stay in this repository, and repository-only files such as `.github/` workflows
+are not shipped to users.
 
 ## Quick Start
 
 ### 1. From a release archive
 
-Download `opencode-chat-v1.14.1-source.zip` from the
+Download the archive for your platform from the
 [Releases](https://github.com/TSCSAM-DEV/opencode-chat/releases) page, extract it and run:
 
-```text
-Start OpenCode Chat.cmd
-```
+- **Windows:** `opencode-chat-v1.15.0-windows.zip` → double-click `Start OpenCode Chat.cmd`
+- **Linux / macOS:** `opencode-chat-v1.15.0-linux.zip` → run `Start-OpenCode-Chat.sh`
 
-The archive contains source only (no `node_modules`, `dist`, caches, screenshots or
-documentation) and keeps the launcher and `app/` layout shown above. On first run the
+The archives contain source only (no `node_modules`, `dist`, caches, screenshots or
+documentation) and keep the launcher and `app/` layout shown above. The Linux launcher is
+stored with its executable bit set, so it runs right after extraction. On first run the
 launcher installs dependencies inside `app/`,
 builds the app, starts the OpenCode engine in the background and opens the browser. The
 console window closes automatically once the app is ready. Use the **Exit** button at the
 top of the panel to stop the server and the OpenCode engine together. Later runs only need
-a double-click. The release workflow builds this archive with `npm run release:pack` from
-the `app/` folder, so the GitHub asset stays small.
+a double-click. The release workflow builds these archives with `npm run release:pack` from
+the `app/` folder, so the GitHub assets stay small.
 
 ### 2. From source
 
@@ -270,7 +271,7 @@ version, run `cd app && npm run build`. Full history: [`CHANGELOG.md`](CHANGELOG
 
 ## Troubleshooting
 
-- **Engine not connected** → run `npm install -g opencode-ai`, then restart the launcher.
+- **Engine not connected** → run `npm install -g @opencode/cli`, then restart the launcher.
 - **Port in use** → the app automatically moves to the next free port and prints the new
   address in the console. You can also set `PORT` manually.
 - **Seeing an old build** → press `Ctrl+R`. The launcher rebuilds when files in `app/src/`
@@ -327,23 +328,24 @@ GPL-3.0; see [`app/THIRD_PARTY_NOTICES.md`](../app/THIRD_PARTY_NOTICES.md) and
 ### پیش‌نیازها
 
 - Node.js 20+ (برای ابزار SQLite، Node.js 22.5+ توصیه می‌شود)
-- موتور OpenCode: `npm install -g opencode-ai`
+- موتور OpenCode: `npm install -g @opencode/cli`
 - مرورگر مدرن (برای تست‌های خودکار Chrome لازم است)
 
 ### ساختار پوشه‌ها
 
-تنها فایل‌های ریشه، لانچر ویندوز و README هستند؛ بقیهٔ اجزا در پوشه‌های جدا قرار دارند:
+لانچرهای استارت و README در ریشه هستند؛ بقیهٔ اجزا در پوشه‌های جدا قرار دارند:
 
 ```text
 README.md                 ← صفحهٔ معرفی در گیت‌هاب (فقط در مخزن)
-Start OpenCode Chat.cmd   ← لانچر
+Start OpenCode Chat.cmd   ← لانچر استارت آسان (ویندوز)
+Start-OpenCode-Chat.sh    ← لانچر استارت آسان (لینوکس / اوبونتو / مک)
 app/                      ← فرانت‌اند، سرور محلی، تست‌ها، ابزارها، داده و بیلد
 docs/                     ← README، CHANGELOG، LICENSE و تصاویر (فقط در مخزن)
 release/                  ← آرشیوهای ساخته‌شده
 .github/                  ← ورک‌فلوهای CI و انتشار (فقط در مخزن)
 ```
 
-فایل زیپ انتشار فقط شامل `Start OpenCode Chat.cmd`، فایل `LICENSE` و پوشهٔ `app` است.
+هر بستهٔ انتشار شامل یک لانچر، فایل `LICENSE` و پوشهٔ `app` است.
 مستندات و تصاویر در مخزن گیت‌هاب می‌مانند و فایل‌های مخصوص مخزن مثل ورک‌فلوهای
 `.github` داخل زیپ کاربران قرار نمی‌گیرند.
 
@@ -359,10 +361,12 @@ npm run start
 # → http://127.0.0.1:5178
 ```
 
-یا در ویندوز فایل `Start OpenCode Chat.cmd` را در ریشهٔ پروژه دابل‌کلیک کنید. بستهٔ ریلیز
+یا بستهٔ مخصوص سیستم خود را دانلود کنید و لانچر را اجرا کنید. در ویندوز فایل
+`Start OpenCode Chat.cmd` و در لینوکس و مک فایل `Start-OpenCode-Chat.sh` دابل‌کلیک
+می‌شود. بستهٔ ریلیز
 فقط سورس تمیز و سبک است (بدون `node_modules` و `dist`)؛ اولین اجرا فایل‌های مورد نیاز
 را داخل `app/` دانلود می‌کند، برنامه را بیلد می‌کند و موتور را در پس‌زمینه اجرا می‌کند.
-پس از آماده‌شدن برنامه، پنجرهٔ CMD خودکار بسته می‌شود. برای خاموش‌کردن کامل سرور و
+پس از آماده‌شدن برنامه، پنجرهٔ ترمینال خودکار بسته می‌شود. برای خاموش‌کردن کامل سرور و
 هستهٔ OpenCode از دکمهٔ **Exit** در بالای پنل استفاده کنید. برای ساخت دوبارهٔ همین بسته
 از داخل `app/` دستور `npm run release:pack` را اجرا کنید.
 

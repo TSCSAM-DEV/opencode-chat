@@ -190,7 +190,18 @@ function clientFolders() {
 function isRunnable(file) {
   try {
     if (!fs.statSync(file).isFile()) return false
-    if (!IS_WIN) accessSync(file, fsConstants.X_OK)
+    if (!IS_WIN) {
+      try {
+        accessSync(file, fsConstants.X_OK)
+      } catch {
+        try {
+          fs.chmodSync(file, 0o755)
+          accessSync(file, fsConstants.X_OK)
+        } catch {
+          return false
+        }
+      }
+    }
     return true
   } catch {
     return false

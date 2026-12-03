@@ -27,7 +27,7 @@ export async function findGit() {
 
 async function git(args, options = {}) {
   const exe = await findGit()
-  if (!exe) throw new ToolError("git is not installed or not on PATH. Install Git for Windows, then retry.", "NO_GIT")
+  if (!exe) throw new ToolError("git is not installed or not on PATH. Install Git, then retry.", "NO_GIT")
   const cwd = resolvePath(options.cwd || ".", { mustExist: true })
   const res = await runProcess(exe, args, { cwd, timeout: options.timeout || 60_000 })
   if (res.code !== 0) throw new ToolError(`git ${args.join(" ")} failed: ${(res.stderr || res.stdout).slice(0, 2000)}`, "GIT_FAILED")

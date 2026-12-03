@@ -1,9 +1,26 @@
-import puppeteer from "puppeteer-core"
+import fs from "node:fs"
 import fsp from "node:fs/promises"
+import puppeteer from "puppeteer-core"
+
+function findChrome() {
+  const candidates = [
+    process.env.CHROME_PATH,
+    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  ].filter(Boolean)
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate
+  }
+  return candidates[0] || "google-chrome"
+}
 
 await fsp.mkdir("tests/tmp-tools", { recursive: true })
 const browser = await puppeteer.launch({
-  executablePath: process.env.CHROME_PATH ?? "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+  executablePath: findChrome(),
   headless: "new",
   defaultViewport: { width: 1280, height: 900 },
 })

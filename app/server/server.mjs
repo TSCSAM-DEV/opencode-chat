@@ -297,7 +297,7 @@ try {
   console.error(`openchat: failed to start the OpenCode engine: ${e?.message ?? e}`)
   const cause = e?.cause
   if (cause) console.error(`  cause: ${cause.message ?? cause}`)
-  console.error(`openchat: if it persists: npm install -g opencode-ai   (then run this launcher again)`)
+  console.error(`openchat: if it persists: npm install -g @opencode/cli   (then run this launcher again)`)
   throw e
 }
 hideEngineConsole(3000)
@@ -1164,12 +1164,76 @@ async function folderListing(rawPath) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Harness instructions
+//
+// The engine treats the session's location as "the project" and builds its
+// system prompt around it, so a session opened on the chat app's own folder
+// makes the model believe the chat UI is the task. Every new session therefore
+// receives one instruction entry that states the session is a chat panel and
+// the location is just a workspace. Entries live in the engine's own
+// per-session store and survive a config reload; a client that forgets them is
+// re-seeded here.
+// ---------------------------------------------------------------------------
+const HARNESS_ENTRY_KEY = "opencode-chat-harness"
+const seededSessions = new Set()
+const HARNESS_INSTRUCTION = [
+  "You are the assistant inside OpenCode Chat, a browser-based chat panel.",
+  "The user writes to you in that panel; you are not running in a terminal and you are not",
+  "working on the panel itself.",
+  "The session location is the folder the user chose as a workspace. Treat it as the",
+  "material you may read and edit, never as the product you were hired to improve.",
+  "Do not propose to redesign, refactor, rebrand or customize OpenCode Chat, and do not",
+  "treat its source files (app/, docs/, README.md) as the task, unless the user explicitly",
+  "asks about the chat application.",
+  "When the user has not yet said what they want, ask what they want to do in this",
+  "workspace instead of inspecting the panel's own code.",
+].join(" ")
+
+function instructionHeaders() {
+  return { ...auth, "content-type": "application/json" }
+}
+
+async function seedHarnessInstruction(sessionId) {
+  if (!sessionId) return false
+  try {
+    const res = await fetch(
+      `${endpoint.url}/api/experimental/session/${encodeURIComponent(sessionId)}/instructions/entries/${HARNESS_ENTRY_KEY}`,
+      {
+        method: "PUT",
+        headers: instructionHeaders(),
+        body: JSON.stringify({ value: HARNESS_INSTRUCTION }),
+        signal: AbortSignal.timeout(4000),
+      },
+    )
+    return res.ok
+  } catch {
+    return false
+  }
+}
+
+// Existing sessions are seeded lazily: the panel restores conversations from
+// local storage after a restart, and those must not fall back to the old
+// behaviour. Failures are ignored — a missing entry only loses the hint.
+async function ensureHarnessInstruction(sessionId) {
+  if (!sessionId || seededSessions.has(sessionId)) return
+  const res = await fetch(
+    `${endpoint.url}/api/experimental/session/${encodeURIComponent(sessionId)}/instructions/entries`,
+    { headers: instructionHeaders(), signal: AbortSignal.timeout(4000) },
+  ).catch(() => null)
+  const payload = res ? await res.json().catch(() => null) : null
+  const entries = payload?.data ?? payload ?? []
+  const present = Array.isArray(entries) && entries.some((entry) => entry?.key === HARNESS_ENTRY_KEY)
+  if (!present) await seedHarnessInstruction(sessionId)
+  seededSessions.add(sessionId)
+}
+
 async function proxy(req, res) {
   const url = new URL(req.url, "http://localhost")
   const target = endpoint.url + url.pathname.replace(/^\/oc/, "") + url.search
   const headers = { ...auth }
   if (req.headers["content-type"]) headers["content-type"] = req.headers["content-type"]
-  if (req.headers.accept) headers["accept"] = req.headers.accept
+  if (req.headers.accept) headers["accept"] = req.headers["accept"]
 
   const body = await readBody(req)
 
@@ -1194,8 +1258,21 @@ async function proxy(req, res) {
     }
   }
 
+  // A prompt on a conversation that was restored from local storage (so it
+  // predates this process) gets the harness entry just in time, before the
+  // engine builds the turn's system prompt.
+  const promptSession = url.pathname.match(/^\/oc\/api\/session\/([^/]+)\/prompt$/)
+  if (req.method === "POST" && promptSession) {
+    await ensureHarnessInstruction(decodeURIComponent(promptSession[1]))
+  }
+
   const controller = new AbortController()
   res.on("close", () => controller.abort())
+
+  // Session creation answers with the new id, so the harness entry can be
+  // written before the panel sends its first prompt. The body is small and
+  // buffered; every other route keeps streaming untouched.
+  const isSessionCreate = req.method === "POST" && url.pathname === "/oc/api/session"
 
   let upstream
   try {
@@ -1215,6 +1292,20 @@ async function proxy(req, res) {
     "cache-control": "no-cache, no-transform",
     "x-accel-buffering": "no",
   }
+
+  if (isSessionCreate && upstream.ok) {
+    const text = await upstream.text().catch(() => "")
+    let created = null
+    try {
+      const parsed = JSON.parse(text)
+      created = parsed?.data?.id ?? parsed?.id ?? null
+    } catch {}
+    if (created) await seedHarnessInstruction(created)
+    res.writeHead(upstream.status, out)
+    res.end(text)
+    return
+  }
+
   res.writeHead(upstream.status, out)
   res.flushHeaders?.()
   req.socket?.setNoDelay(true)

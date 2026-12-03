@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="https://nodejs.org"><img alt="Node.js" src="https://img.shields.io/badge/Node.js-20%2B-339933?logo=nodedotjs&logoColor=white"></a>
-  <a href="https://github.com/TSCSAM-DEV/opencode-chat/releases"><img alt="Version" src="https://img.shields.io/badge/version-1.14.1-blue"></a>
+  <a href="https://github.com/TSCSAM-DEV/opencode-chat/releases"><img alt="Version" src="https://img.shields.io/badge/version-1.15.0-blue"></a>
   <a href="https://opencode.ai"><img alt="OpenCode" src="https://img.shields.io/badge/OpenCode-v2-4B74E1"></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey">
 </p>
@@ -53,13 +53,35 @@ or **Settings → General → Language** to switch. The choice is stored in `loc
   token never reaches the browser; a local authenticated proxy enforces Host/Origin
   allowlists, CSP and body limits.
 
-## What's new in v1.14.1
+## What's new in v1.15.0
 
-**Fixed:** the **New chat** button no longer passes the browser click event as a project
-path. It opens a fresh conversation in the active project instead of showing
-`e.startsWith is not a function`.
+**Two platform archives.** Releases now ship one download per platform instead of a single
+mixed archive:
 
-The v1.14.0 routing update remains the main feature set of this release:
+| Download | Contents | Start it with |
+|---|---|---|
+| `opencode-chat-v1.15.0-windows.zip` | `Start OpenCode Chat.cmd`, `LICENSE`, `app/` | double-click the `.cmd` |
+| `opencode-chat-v1.15.0-linux.zip` | `Start-OpenCode-Chat.sh`, `LICENSE`, `app/` | run the `.sh` (already executable) |
+
+**Linux and macOS launcher.** `Start-OpenCode-Chat.sh` mirrors the Windows launcher: it
+checks Node.js, offers to install the OpenCode engine and the app dependencies with a
+`[Y/n]` prompt, rebuilds the frontend when the sources are newer, and starts the server in
+the background. All of its terminal output is English so the console stays readable. On
+Ubuntu it falls back to `zenity`, `kdialog` or `notify-send` for prompts and errors when it
+is started from a file manager instead of a terminal.
+
+**The chat panel is no longer mistaken for the project.** The engine builds its system
+prompt around the session's location, so a session opened on the app's own folder made the
+model believe the chat UI was the task. Every session now receives one per-session
+instruction entry that states the panel is a harness and the location is only a workspace;
+sessions restored from browser storage are seeded before their next prompt.
+
+**Cross-platform fixes.** The Psiphon client is marked executable automatically on Linux,
+Chrome discovery now includes the Linux and macOS paths, the bundled tests find the browser
+on every platform instead of hard-coding a Windows path, and engine errors point at
+`@opencode/cli` — the v2 engine package — instead of the retired `opencode-ai`.
+
+The v1.14.0 routing update and the v1.14.1 New chat fix remain part of this release:
 
 - **One routing policy for all three route types.** Choose automatic, direct, any enabled
   cloud relay or a specific tunnel region as the primary route; automatic rotation and
@@ -81,12 +103,11 @@ See [`docs/CHANGELOG.md`](docs/CHANGELOG.md) for the full history since v1.1.0.
 
 ### From a release archive
 
-Download the latest `opencode-chat-v1.14.1-source.zip` from
+Download the archive for your platform from
 [Releases](https://github.com/TSCSAM-DEV/opencode-chat/releases/latest), extract it and run:
 
-```text
-Start OpenCode Chat.cmd
-```
+- **Windows:** `opencode-chat-v1.15.0-windows.zip` → double-click `Start OpenCode Chat.cmd`
+- **Linux / macOS:** `opencode-chat-v1.15.0-linux.zip` → run `Start-OpenCode-Chat.sh`
 
 The first run installs dependencies inside `app/`, builds the frontend, starts the OpenCode
 engine in the background and opens the browser. Later runs only need a double-click. Use
@@ -103,22 +124,25 @@ npm run start
 ```
 
 Requirements: **Node.js 20+** (22.5+ recommended for the SQLite tool) and the OpenCode
-engine (`npm install -g opencode-ai`).
+engine (`npm install -g @opencode/cli`).
 
 ## Project layout
 
 ```text
 README.md                 ← GitHub landing page (repository only)
 Start OpenCode Chat.cmd   ← double-click launcher (Windows)
+Start-OpenCode-Chat.sh    ← double-click launcher (Linux / macOS)
 app/                      ← frontend, local server, tests, tools, data and build
 docs/                     ← README, CHANGELOG, LICENSE and screenshots (repository only)
+```
 .github/                  ← CI and release workflows (repository only)
 release/                  ← generated source archives (not shipped)
 ```
 
-The release zip contains only `Start OpenCode Chat.cmd`, `LICENSE` and `app/`;
-documentation and screenshots stay in this repository. Caches, `node_modules`, `dist`,
-logs and local provider data are never included.
+Each release archive contains one launcher (`Start OpenCode Chat.cmd` on Windows or
+`Start-OpenCode-Chat.sh` on Linux), `LICENSE` and `app/`; documentation and screenshots stay
+in this repository. Caches, `node_modules`, `dist`, logs and local provider data are never
+included.
 
 ## Documentation
 
@@ -156,9 +180,15 @@ notices and `app/server/psiphon/LICENSE`.
 
 ### شروع سریع
 
-آخرین بستهٔ سورس را از صفحهٔ [Releases](https://github.com/TSCSAM-DEV/opencode-chat/releases/latest)
-دانلود کنید، از حالت فشرده خارج کنید و `Start OpenCode Chat.cmd` را اجرا کنید. اولین اجرا
-وابستگی‌ها را نصب، برنامه را بیلد و موتور را در پس‌زمینه اجرا می‌کند. برای خاموش‌کردن کامل،
+بستهٔ مربوط به سیستم خود را از صفحهٔ [Releases](https://github.com/TSCSAM-DEV/opencode-chat/releases/latest)
+دانلود کنید، از حالت فشرده خارج کنید و فایل استارت را اجرا کنید:
+
+- در ویندوز: بستهٔ ویندوزی و سپس دبل‌کلیک روی `Start OpenCode Chat.cmd`
+- در لینوکس / اوبونتو / مک: بستهٔ لینوکسی و سپس اجرای `Start-OpenCode-Chat.sh`
+
+فایل استارت لینوکس از قبل مجوز اجرا دارد و نیازی به دستور اضافه ندارد.
+
+اولین اجرا وابستگی‌ها را نصب، برنامه را بیلد و موتور را در پس‌زمینه اجرا می‌کند. برای خاموش‌کردن کامل،
 از دکمهٔ **Exit** در پنل استفاده کنید.
 
 از سورس:
@@ -172,7 +202,7 @@ npm run start
 ```
 
 پیش‌نیازها: Node.js 20+ (برای ابزار SQLite، نسخهٔ 22.5+ توصیه می‌شود) و موتور OpenCode
-(`npm install -g opencode-ai`).
+(`npm install -g @opencode/cli`).
 
 ### مستندات
 

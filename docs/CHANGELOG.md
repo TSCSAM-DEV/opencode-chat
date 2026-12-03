@@ -1,5 +1,36 @@
 # Changelog / تاریخچهٔ تغییرات
 
+## v1.15.0 — 2026-12-03
+
+### Added
+
+- **Two platform release archives.** `release:pack` now produces
+  `opencode-chat-v1.15.0-windows.zip` and `opencode-chat-v1.15.0-linux.zip` instead of one
+  mixed archive. Each contains exactly one launcher, `LICENSE` and `app/`, so a download is
+  never larger than the platform it targets.
+- **Linux and macOS launcher** (`Start-OpenCode-Chat.sh`). It mirrors the Windows launcher:
+  it checks Node.js, offers to install `@opencode/cli` and the app dependencies through a
+  `[Y/n]` prompt, rebuilds the frontend when `app/src` is newer than `app/dist`, and starts
+  the server detached. Terminal output is English only; when it runs without a terminal it
+  uses `zenity`, `kdialog` or `notify-send` for prompts and errors.
+- **Per-session harness instruction.** Every new session receives an instruction entry that
+  states the panel is a chat harness and the session location is only a workspace, so the
+  model no longer proposes to redesign or customize OpenCode Chat when the location happens
+  to be the app's own folder. Sessions restored from browser storage are seeded before
+  their next prompt.
+
+### Changed
+
+- The Linux archive stores `Start-OpenCode-Chat.sh` with the executable bit set, so it runs
+  straight after extraction.
+- Engine errors now point at `@opencode/cli` (the v2 engine) instead of the retired
+  `opencode-ai` package.
+- Chrome discovery in the system and catalog tools, and in every bundled test, includes the
+  Linux and macOS paths instead of hard-coding a Windows executable path.
+- The bundled Psiphon client is marked executable automatically on Linux before the first
+  start, instead of failing with a "not executable" error.
+- The git tool error no longer names "Git for Windows" on other platforms.
+
 ## v1.14.1 — 2026-11-14
 
 ### Fixed
