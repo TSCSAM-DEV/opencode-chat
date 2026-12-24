@@ -10,13 +10,13 @@ import { OpenCode } from "@opencode/client"
 import { Service } from "@opencode/client/service"
 import { applyEdits, modify, parse, printParseErrorCode } from "jsonc-parser"
 import {
-  addCustomRelay,
   deleteRelayById,
+  deleteRelaysById,
   deployAndAddRelay,
   forgetSavedToken,
   forwardViaRelays,
   getPublicState,
-  getRelaySources,
+  setStaleCodeHint,
   inspectVercelPlan,
   recycleRelayById,
   syncEngineProviderRouting,
@@ -24,28 +24,45 @@ import {
   updateRelayConfig,
 } from "./relay-manager.mjs"
 import {
-  psiphonConnect,
-  psiphonDisconnect,
-  psiphonProbeRegion,
-  psiphonRenew,
-  psiphonSetListener,
-  psiphonSetSettings,
-  psiphonStart,
-  psiphonStop,
-  psiphonTestAll,
-  psiphonTestRegion,
-  psiphonUpdateServers,
-} from "./psiphon-manager.mjs"
-import {
   TOOL_SERVER_NAME,
   ensureToolServerRegistered,
   fetchMcpStatus,
   reloadEngineConfig,
   restartToolServer,
 } from "./tooling.mjs"
+import {
+  adapterAnthropic,
+  adapterOpenAi,
+  anthropicError,
+  bridgeAuthorized,
+  defaultWorkspace,
+  freshIds,
+  isAbortSignalError,
+  listBridgeModels,
+  listEngineSkills,
+  listRawModels,
+  makeAnthropicBuilder,
+  makeOpenAiBuilder,
+  messagesToPrompt,
+  normalizeError,
+  openAiError,
+  providerTarget,
+  publicBridgeState,
+  readBridgeState,
+  resolveModel,
+  runCompletion,
+  updateBridgeState,
+} from "./api-bridge.mjs"
+import {
+  anthropicStopReason,
+  anthropicToOpenAi,
+  applySkillsToRequest,
+  callProvider,
+  harnessStreamOpener,
+  openAiFinishReason,
+  openAiToProvider,
+} from "./api-harness.mjs"
 
-// Server-side messages that can reach the UI follow the language sent by the
-// client (English by default). Engine/relay diagnostics keep their own text.
 function requestLang(req) {
   const raw = String(req?.headers?.["accept-language"] ?? "").toLowerCase()
   return raw.includes("fa") ? "fa" : "en"
@@ -115,16 +132,38 @@ function deepMerge(base, patch) {
   return patch
 }
 
-// server.mjs lives in app/server; the Vite app, tools and data live one level up.
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
+
+// Panel version, shown by /health and /v1/models callers.
+const APP_VERSION = (() => {
+  try {
+    return String(JSON.parse(fsSync.readFileSync(path.join(root, "package.json"), "utf8")).version || "?")
+  } catch {
+    return "?"
+  }
+})()
+
+const SERVER_STARTED_AT = Date.now()
+function relayCodeMtime() {
+  try {
+    return fsSync.statSync(path.join(root, "server", "relay-manager.mjs")).mtimeMs
+  } catch {
+    return 0
+  }
+}
 const prod = process.argv.includes("--prod")
 // let (نه const): اگر پورت را برنامهٔ دیگری گرفته باشد، به یک پورت آزاد مهاجرت
 // می‌کنیم و hostAllowed/originAllowed هم باید پورت جدید را ببینند.
 let PORT = Number(process.env.PORT || 5178)
+// Loopback by default; set OPENCODE_CHAT_HOST to listen on another interface
+// (for example 0.0.0.0 to reach the panel from a LAN device). The Host/Origin
+// guards accept whatever address the server actually binds to.
+const HOST = String(process.env.OPENCODE_CHAT_HOST || "127.0.0.1").trim() || "127.0.0.1"
 const dirArg = process.argv.find((arg) => arg.startsWith("--dir="))
-const workdir = path.resolve(process.env.OPENCODE_CHAT_DIR || (dirArg ? dirArg.slice(6) : process.cwd()))
+const requestedDir = process.env.OPENCODE_CHAT_DIR || (dirArg ? dirArg.slice(6) : "")
+const workdir = requestedDir ? path.resolve(requestedDir) : ""
 const shouldOpen = process.argv.includes("--open")
-let url = `http://127.0.0.1:${PORT}`
+let url = `http://${HOST === "0.0.0.0" || HOST === "::" ? "127.0.0.1" : HOST}:${PORT}`
 
 function openBrowser() {
   const child =
@@ -149,8 +188,6 @@ function readServiceInfoSync() {
   }
 }
 
-// The Windows launcher starts the server detached and waits for this handshake
-// file before closing its console window.
 function writeLaunchStatus() {
   const file = process.env.OPENCODE_CHAT_STATUS_FILE
   if (!file) return
@@ -351,14 +388,60 @@ async function syncRelaysToEngine() {
   }).catch(() => {})
 }
 
-// ---------------------------------------------------------------------------
-// Bundled MCP tool hub
-//
-// The tools live in app/server/mcp. At startup we merge a local stdio server
-// into the user's OpenCode config and reload it. Existing MCP servers and
-// JSONC comments are preserved. The model sees the tools directly because
-// codemode is disabled; no slash command or manual invocation is needed.
-// ---------------------------------------------------------------------------
+// The Test is a real chat message, not a synthetic probe. It must use the same
+// model, variant and API key the chat session uses, otherwise a per-model or
+// per-variant free-tier limit is reported for a relay that chat serves fine.
+// The active session's model is read from the engine; if the engine has no
+// session yet, the first opencode chat model is used.
+const RELAY_TEST_MODEL = "deepseek-v4.1-flash-free"
+let relayTestModelCache = { at: 0, value: { model: RELAY_TEST_MODEL, apiKey: "public", reasoningEffort: "" } }
+async function relayChatModel() {
+  try {
+    const res = await fetch(`${endpoint.url}/api/session?limit=50`, {
+      headers: { ...auth },
+      signal: AbortSignal.timeout(8000),
+    })
+    if (!res.ok) return null
+    const body = await res.json()
+    const rows = Array.isArray(body?.data) ? body.data : Array.isArray(body) ? body : []
+    const sessions = rows
+      .filter((s) => String(s?.model?.id || s?.model?.modelID || ""))
+      .sort((a, b) => Number(b?.time?.updated || 0) - Number(a?.time?.updated || 0))
+    return sessions[0]?.model || null
+  } catch {
+    return null
+  }
+}
+async function relayTestModel() {
+  if (Date.now() - relayTestModelCache.at < 30_000) return relayTestModelCache.value
+  try {
+    const rows = await listRawModels(endpoint.url, auth)
+    const usable = rows.filter((r) => String(r?.providerID || "") === "opencode" && providerTarget(r))
+    const chatModel = await relayChatModel()
+    const wanted = String(chatModel?.id || chatModel?.modelID || "")
+    const chosen =
+      usable.find((r) => String(r.modelID || r.id) === wanted) ||
+      usable.find((r) => String(r.modelID || r.id) === RELAY_TEST_MODEL) ||
+      usable.find((r) => /deepseek/i.test(String(r.name || r.id))) ||
+      usable[0]
+    if (chosen) {
+      const variant = String(chatModel?.variant || "")
+      const row = (Array.isArray(chosen.variants) ? chosen.variants : []).find((v) => String(v?.id || "") === variant)
+      const effort = row?.settings?.reasoningEffort
+      relayTestModelCache = {
+        at: Date.now(),
+        value: {
+          model: String(chosen.modelID || chosen.id),
+          apiKey: String(chosen.settings?.apiKey || "public"),
+          reasoningEffort: typeof effort === "string" ? effort : "",
+        },
+      }
+    }
+  } catch {}
+  // An unreachable engine keeps the previous or default choice.
+  return relayTestModelCache.value
+}
+
 let toolServerState = {
   name: TOOL_SERVER_NAME,
   registered: false,
@@ -383,17 +466,11 @@ async function syncToolsToEngine({ reconnect = false } = {}) {
     }
     await reloadEngineConfig(endpoint.url, auth, 5000)
     if (result.changed) console.log(`openchat: local tools registered in ${result.path}`)
-    // A config reload updates the server definition, but an already-connected
-    // MCP process keeps its original tool catalog (including codemode). Force a
-    // fresh handshake when requested; startup schedules this after the engine's
-    // tool registry has settled, because a reconnect that is too early can be
-    // missed by the registry's ToolsChanged subscription.
     if (reconnect) {
       const reconnected = await restartToolServer(endpoint.url, auth, 30_000)
       toolServerState.reconnected = reconnected
       if (!reconnected) console.warn("openchat: local tools registered but the MCP handshake did not complete yet")
     }
-    // Give the engine a moment to finish the handshake, then record status.
     setTimeout(async () => {
       toolServerState.status = await fetchMcpStatus(endpoint.url, auth)
       toolServerState.checkedAt = Date.now()
@@ -411,20 +488,16 @@ async function syncToolsToEngine({ reconnect = false } = {}) {
   }
 }
 
-// ---------------------------------------------------------------------------
 // ظرفیت کانتکس و حداکثر خروجی مدل‌ها
-//
 // موتور OpenCode این اعداد را از models.dev و کاتالوگ پرووایدرها می‌خواند و
 // برای چند مدلِ رایگانِ OpenCode مقدار پیش‌فرض (۲۰۰ هزار / ۳۲ هزار) را ثبت
 // کرده — در حالی که سازندهٔ اصلی مدل، پنجرهٔ ۱ میلیونی اعلام کرده است.
-//
 // «model-limits.json» مرجع این پروژه است: مقادیری که از سایت خودِ پرووایدر یا
 // سازندهٔ مدل تأیید شده‌اند. دو جا مصرف می‌شود:
 //   ۱) نوشته می‌شود در تنظیمات موتور (providers.<id>.models.<model>.limit) تا
 //      خود موتور هم عدد درست را در آستانهٔ فشرده‌سازی و در /api/model بدهد.
 //   ۲) در رابط کاربری روی دادهٔ موتور اعمال می‌شود تا نمایش حتی پیش از نوشتن
 //      در فایل پیکربندی هم درست باشد.
-// ---------------------------------------------------------------------------
 const MODEL_LIMITS_PATH = path.join(root, "data", "model-limits.json")
 const TOOL_CATALOG_PATH = path.join(root, "data", "tool-catalog.json")
 let toolCatalogCache = { at: 0, data: null }
@@ -608,15 +681,6 @@ async function runModelLimitSync({ force = false } = {}) {
   return { ...summary, rows }
 }
 
-// ---------------------------------------------------------------------------
-// Custom providers
-//
-// Providers added from Settings → Custom providers are stored in
-// data/custom-providers.json (local UI state, including disabled entries) and
-// the enabled ones are written into the engine's providers map. Keeping the
-// UI list separate from the engine config means a provider can be switched off
-// without losing its base URL, key and model list.
-// ---------------------------------------------------------------------------
 const CUSTOM_PROVIDERS_PATH = path.join(root, "data", "custom-providers.json")
 const CUSTOM_PROVIDER_PACKAGES = {
   anthropic: "@opencode/ai/providers/anthropic-compatible",
@@ -833,14 +897,6 @@ async function deleteCustomProvider(id) {
   })
 }
 
-// هر تغییری در تونل محلی باید مسیردهی موتور را دوباره همگام کند؛ مثل
-// متصل‌شدن، قطع‌شدن یا ازکارافتادن یک منطقه. خودِ همگام‌سازی تغییر مسیر را
-// فقط وقتی اعمال می‌کند که حداقل یک رله یا تونل فعال وجود داشته باشد.
-psiphonSetListener(() => {
-  void syncRelaysToEngine().catch((error) => {
-    console.warn(`openchat: tunnel relay sync failed: ${error?.message ?? error}`)
-  })
-})
 await syncRelaysToEngine()
 await syncToolsToEngine()
 // همگام‌سازی ظرفیت‌ها عمداً بلاک‌کننده نیست: راه‌اندازی پنل نباید منتظر موتور
@@ -926,6 +982,7 @@ const MIME = {
 
 const MB = 1024 * 1024
 const API_BODY_LIMIT = 16 * MB
+const BRIDGE_BODY_LIMIT = 50 * MB
 const CONFIG_BODY_LIMIT = 2 * MB
 const UPLOAD_BODY_LIMIT = 40 * MB
 
@@ -966,6 +1023,12 @@ function hostAllowed(hostHeader) {
   if (!hostHeader) return false
   const host = String(hostHeader).toLowerCase()
   if (host === `127.0.0.1:${PORT}` || host === `localhost:${PORT}` || host === `[::1]:${PORT}`) return true
+  // When the user bound the panel to another interface (OPENCODE_CHAT_HOST),
+  // accept that address too; otherwise only loopback host names are valid.
+  if (HOST && HOST !== "127.0.0.1" && HOST !== "localhost" && HOST !== "::1") {
+    const h = HOST.toLowerCase()
+    if (host === `${h}:${PORT}` || host === h) return true
+  }
   return PORT === 80 && LOOPBACK_HOSTS.has(host)
 }
 
@@ -1049,11 +1112,6 @@ function isAbsoluteDir(dir) {
   return /^[A-Za-z]:[\\/]/.test(dir) || /^\\\\[^\\]/.test(dir) || dir.startsWith("/")
 }
 
-// ---------------------------------------------------------------------------
-// Folder browser for the project picker. The app is local-only, so the UI can
-// browse real directories, but every response is still plain JSON and the
-// caller only ever receives directory names/paths (never file contents).
-// ---------------------------------------------------------------------------
 const SKIP_FOLDER_NAMES = new Set([
   "node_modules",
   "$Recycle.Bin",
@@ -1105,7 +1163,7 @@ async function listFolderPlaces() {
   }
   const home = os.homedir()
   const candidates = [
-    { name: "Current project", path: workdir },
+    ...(workdir ? [{ name: "Current project", path: workdir }] : []),
     { name: "Home", path: home },
     { name: "Desktop", path: path.join(home, "Desktop") },
     { name: "Documents", path: path.join(home, "Documents") },
@@ -1125,7 +1183,7 @@ async function listFolderPlaces() {
 }
 
 async function folderListing(rawPath) {
-  const target = path.resolve(rawPath || workdir)
+  const target = path.resolve(rawPath || workdir || os.homedir())
   const stat = await fsp.stat(target).catch(() => null)
   if (!stat?.isDirectory()) {
     const err = new Error("folder not found")
@@ -1146,8 +1204,6 @@ async function folderListing(rawPath) {
       folders.push({ name: entry.name, path: full })
       continue
     }
-    // Junctions/symlinks are common on Windows; include them only when they
-    // resolve to a directory so the picker never offers a broken target.
     if (entry.isSymbolicLink() && (await isDirectory(full))) {
       folders.push({ name: entry.name, path: full })
     }
@@ -1164,17 +1220,6 @@ async function folderListing(rawPath) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Harness instructions
-//
-// The engine treats the session's location as "the project" and builds its
-// system prompt around it, so a session opened on the chat app's own folder
-// makes the model believe the chat UI is the task. Every new session therefore
-// receives one instruction entry that states the session is a chat panel and
-// the location is just a workspace. Entries live in the engine's own
-// per-session store and survive a config reload; a client that forgets them is
-// re-seeded here.
-// ---------------------------------------------------------------------------
 const HARNESS_ENTRY_KEY = "opencode-chat-harness"
 const seededSessions = new Set()
 const HARNESS_INSTRUCTION = [
@@ -1212,9 +1257,6 @@ async function seedHarnessInstruction(sessionId) {
   }
 }
 
-// Existing sessions are seeded lazily: the panel restores conversations from
-// local storage after a restart, and those must not fall back to the old
-// behaviour. Failures are ignored — a missing entry only loses the hint.
 async function ensureHarnessInstruction(sessionId) {
   if (!sessionId || seededSessions.has(sessionId)) return
   const res = await fetch(
@@ -1258,9 +1300,6 @@ async function proxy(req, res) {
     }
   }
 
-  // A prompt on a conversation that was restored from local storage (so it
-  // predates this process) gets the harness entry just in time, before the
-  // engine builds the turn's system prompt.
   const promptSession = url.pathname.match(/^\/oc\/api\/session\/([^/]+)\/prompt$/)
   if (req.method === "POST" && promptSession) {
     await ensureHarnessInstruction(decodeURIComponent(promptSession[1]))
@@ -1269,9 +1308,6 @@ async function proxy(req, res) {
   const controller = new AbortController()
   res.on("close", () => controller.abort())
 
-  // Session creation answers with the new id, so the harness entry can be
-  // written before the panel sends its first prompt. The body is small and
-  // buffered; every other route keeps streaming untouched.
   const isSessionCreate = req.method === "POST" && url.pathname === "/oc/api/session"
 
   let upstream
@@ -1358,11 +1394,607 @@ async function serveStatic(req, res) {
   }
 }
 
+let bridgeState = null
+
+async function currentBridgeState() {
+  if (!bridgeState) bridgeState = await readBridgeState(root)
+  return bridgeState
+}
+
+const BRIDGE_CORS = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET, POST, OPTIONS",
+  "access-control-allow-headers": "authorization, x-api-key, content-type, anthropic-version, anthropic-beta, accept, accept-language, user-agent, x-request-id",
+  "access-control-max-age": "86400",
+}
+
+function bridgeCors(res) {
+  for (const [k, v] of Object.entries(BRIDGE_CORS)) res.setHeader(k, v)
+}
+
+function sseSend(res, event, payload) {
+  if (res.writableEnded) return
+  const line = event ? `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n` : `data: ${typeof payload === "string" ? payload : JSON.stringify(payload)}\n\n`
+  res.write(line)
+}
+
+async function bridgeModelOr404(wanted, res, protocol, effort = "") {
+  if (!wanted) return null
+  const models = await listBridgeModels(endpoint.url, auth).catch(() => [])
+  const found = resolveModel(models, wanted)
+  if (found) {
+    // A caller can ask for a reasoning level either with a ":variant" suffix or
+    // an "effort" field (OpenAI reasoning_effort). The suffix wins.
+    if (!found.variant && effort) {
+      const m = models.find((x) => x.id === found.id)
+      const eff = String(effort).toLowerCase()
+      if (Array.isArray(m?.variants) && m.variants.includes(eff)) found.variant = eff
+    }
+    return found
+  }
+  const err = protocol === "anthropic"
+    ? anthropicError(`Unknown model: ${wanted}`, "invalid_request_error", "model_not_found")
+    : openAiError(`Unknown model: ${wanted}`, "invalid_request_error", "model_not_found")
+  json(res, 404, err)
+  return undefined
+}
+
+// Harness mode looks up the engine row behind the resolved model to learn the
+// provider's own baseURL/apiKey. Models that are not directly callable (the
+// responses-API packages) return null and the caller answers with a clear
+// error instead of silently dropping the client's tools.
+async function bridgeHarnessTarget(modelId) {
+  if (!modelId) return null
+  const [providerID, ...rest] = String(modelId).split("/")
+  const bare = rest.join("/")
+  const rows = await listRawModels(endpoint.url, auth)
+  const row = rows.find(
+    (r) =>
+      String(r?.providerID || "") === providerID &&
+      (String(r?.id || "") === bare || String(r?.modelID || "") === bare),
+  )
+  return providerTarget(row)
+}
+
+function toolsNotSupported(protocol, modelId, requested) {
+  const message = `Model ${modelId || requested} cannot take client tools directly (its provider is not OpenAI-compatible chat). Choose another model or omit "tools".`
+  return protocol === "anthropic"
+    ? anthropicError(message, "invalid_request_error", "tools_not_supported")
+    : openAiError(message, "invalid_request_error", "tools_not_supported")
+}
+
+// OpenAI protocol, harness mode: the client owns the tools. The provider is
+// called directly and its tool_calls are forwarded, so the client can run
+// them and send the results back in a follow-up request.
+async function bridgeChatHarness(res, body, turn, modelId, variant, ids, signalController) {
+  const n = Number(body?.n)
+  if (Number.isFinite(n) && n > 1) {
+    return json(res, 400, openAiError("n > 1 is not supported by the API bridge.", "invalid_request_error", "unsupported_parameter"))
+  }
+  let target
+  try {
+    target = await bridgeHarnessTarget(modelId)
+  } catch (err) {
+    return json(res, 502, openAiError(String(err?.message ?? err), "api_error"))
+  }
+  if (!target) return json(res, 400, toolsNotSupported("openai", modelId, turn.model))
+  let request = openAiToProvider(body, target, variant)
+  if (turn.skills.length > 0) {
+    const rows = await listEngineSkills(endpoint.url, auth).catch(() => [])
+    request = applySkillsToRequest(request, rows, turn.skills)
+  }
+  const modelLabel = `${target.providerID}/${target.modelID}`
+
+  if (!turn.stream) {
+    try {
+      const result = await callProvider({ target, request, signal: signalController.signal })
+      if (signalController.signal.aborted) return
+      const message = {
+        role: "assistant",
+        content: result.toolCalls.length > 0 ? result.text || null : result.text || "",
+      }
+      if (result.reasoning) message.reasoning_content = result.reasoning
+      if (result.toolCalls.length > 0) {
+        message.tool_calls = result.toolCalls.map((call) => ({
+          id: call.id,
+          type: "function",
+          function: { name: call.name, arguments: call.arguments },
+        }))
+      }
+      return json(res, 200, {
+        id: ids.id,
+        object: "chat.completion",
+        created: ids.created,
+        model: modelLabel,
+        choices: [
+          {
+            index: 0,
+            message,
+            finish_reason: openAiFinishReason(result.finish, result.toolCalls.length > 0),
+          },
+        ],
+        usage: result.usage || { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+      })
+    } catch (err) {
+      if (signalController.signal.aborted) return
+      const e = err?.normalized || normalizeError(isAbortSignalError(err) ? 504 : 502, String(err?.message ?? err))
+      return json(res, e.status, openAiError(e.message, e.type, e.code))
+    }
+  }
+
+  const builder = makeOpenAiBuilder({
+    id: ids.id,
+    created: ids.created,
+    model: modelLabel,
+    includeUsage: turn.includeUsage,
+    reasoning: turn.reasoning,
+    send: (payload) => sseSend(res, null, payload),
+  })
+  const stream = harnessStreamOpener(res, builder)
+  try {
+    const onEvent = bindBlockStream(builder, { reasoning: turn.reasoning })
+    const result = await callProvider({
+      target,
+      request,
+      signal: signalController.signal,
+      onEvent,
+      onOpen: stream.open,
+    })
+    if (!signalController.signal.aborted) {
+      builder.usage(result.usage)
+      builder.finish(openAiFinishReason(result.finish, result.toolCalls.length > 0))
+    }
+  } catch (err) {
+    if (!signalController.signal.aborted) {
+      const e = err?.normalized || normalizeError(isAbortSignalError(err) ? 504 : 502, String(err?.message ?? err))
+      // Rejected before the stream was committed: the client gets the
+      // provider's real status, so its own retry logic can react to a 429/401.
+      if (!stream.started) return json(res, e.status, openAiError(e.message, e.type, e.code))
+      builder.fail(e)
+    }
+  } finally {
+    stream.close()
+  }
+}
+
+// Anthropic protocol, harness mode: tool_use blocks and stop_reason
+// "tool_use" go back to the client instead of being executed by the engine.
+async function bridgeMessagesHarness(res, body, turn, modelId, variant, ids, signalController) {
+  let target
+  try {
+    target = await bridgeHarnessTarget(modelId)
+  } catch (err) {
+    return json(res, 502, anthropicError(String(err?.message ?? err), "api_error"))
+  }
+  if (!target) return json(res, 400, toolsNotSupported("anthropic", modelId, turn.model))
+  let request = anthropicToOpenAi(body, target, variant)
+  if (turn.skills.length > 0) {
+    const rows = await listEngineSkills(endpoint.url, auth).catch(() => [])
+    request = applySkillsToRequest(request, rows, turn.skills)
+  }
+  const modelLabel = `${target.providerID}/${target.modelID}`
+
+  if (!turn.stream) {
+    try {
+      const result = await callProvider({ target, request, signal: signalController.signal })
+      if (signalController.signal.aborted) return
+      const content = []
+      if (result.reasoning) content.push({ type: "thinking", thinking: result.reasoning })
+      if (result.text) content.push({ type: "text", text: result.text })
+      for (const call of result.toolCalls) {
+        let input = {}
+        try {
+          input = call.arguments ? JSON.parse(call.arguments) : {}
+        } catch {
+          input = {}
+        }
+        content.push({ type: "tool_use", id: call.id, name: call.name, input })
+      }
+      if (content.length === 0) content.push({ type: "text", text: "" })
+      const usage = result.usage || {}
+      return json(res, 200, {
+        id: ids.id,
+        type: "message",
+        role: "assistant",
+        content,
+        model: modelLabel,
+        stop_reason: anthropicStopReason(result.finish, result.toolCalls.length > 0),
+        stop_sequence: null,
+        usage: { input_tokens: usage.prompt_tokens ?? 0, output_tokens: usage.completion_tokens ?? 0 },
+      })
+    } catch (err) {
+      if (signalController.signal.aborted) return
+      const e = err?.normalized || normalizeError(isAbortSignalError(err) ? 504 : 502, String(err?.message ?? err))
+      return json(res, e.status, anthropicError(e.message, e.type, e.code))
+    }
+  }
+
+  const builder = makeAnthropicBuilder({
+    id: ids.id,
+    model: modelLabel,
+    send: (event, payload) => sseSend(res, event, payload),
+  })
+  const stream = harnessStreamOpener(res, builder)
+  try {
+    const onEvent = bindBlockStream(builder, { reasoning: turn.reasoning })
+    const result = await callProvider({
+      target,
+      request,
+      signal: signalController.signal,
+      onEvent,
+      onOpen: stream.open,
+    })
+    if (!signalController.signal.aborted) {
+      builder.usage(result.usage)
+      builder.finish(anthropicStopReason(result.finish, result.toolCalls.length > 0))
+    }
+  } catch (err) {
+    if (!signalController.signal.aborted) {
+      const e = err?.normalized || normalizeError(isAbortSignalError(err) ? 504 : 502, String(err?.message ?? err))
+      // Same rule as OpenAI: a rejection before the stream is committed
+      // answers with the provider's real status.
+      if (!stream.started) return json(res, e.status, anthropicError(e.message, e.type, e.code))
+      builder.fail(e)
+    }
+  } finally {
+    stream.close()
+  }
+}
+
+// Maps the engine's event blocks onto one output builder. One function for
+// both protocols because the block contract is identical; the builders differ.
+function bindBlockStream(builder, { reasoning, onText }) {
+  let sawReasoning = false
+  let textEmitted = false
+  return (ev) => {
+    if (ev.kind === "start") return
+    if (ev.kind === "end") return
+    if (ev.block === "reasoning") {
+      sawReasoning = true
+      if (ev.kind === "delta" && ev.text) builder.reasoningDelta?.(ev.text)
+      return
+    }
+    if (ev.block === "text") {
+      if (ev.kind === "delta" && ev.text) {
+        textEmitted = true
+        builder.textDelta(ev.text)
+        onText?.(ev.text)
+      }
+      return
+    }
+    if (ev.kind === "tool_args") builder.toolArgsDelta(ev.id, ev.name, ev.delta)
+    else if (ev.kind === "tool_args_end" && ev.text) builder.toolArgsDelta(ev.id, ev.name, ev.text)
+    else if (ev.kind === "tool_called") builder.toolCall(ev.id, ev.name, ev.input)
+  }
+}
+
+async function bridgeChatCompletions(req, res, body) {
+  const turn = adapterOpenAi(body)
+  // A tool-result follow-up carries no text of its own, so the prompt check
+  // only applies to agent mode. With tools the request goes to harness mode.
+  const wantsTools = Array.isArray(body?.tools) && body.tools.length > 0
+  if (!wantsTools && !turn.prompt) return json(res, 400, openAiError("messages must contain at least one non-empty message."))
+  const model = await bridgeModelOr404(turn.model, res, "openai", turn.effort || "")
+  if (model === undefined) return
+  const modelId = model?.id ?? null
+  const variant = model?.variant ?? ""
+  const ids = freshIds()
+  const workspace = defaultWorkspace(workdir)
+  const signalController = new AbortController()
+  res.on("close", () => {
+    if (!res.writableEnded) signalController.abort()
+  })
+
+  if (wantsTools) {
+    return bridgeChatHarness(res, body, turn, modelId, variant, ids, signalController)
+  }
+
+  if (!turn.stream) {
+    try {
+      const result = await runCompletion({
+        endpoint: endpoint.url,
+        auth,
+        workspace,
+        model: modelId,
+        variant,
+        agent: turn.agent,
+        skills: turn.skills,
+        prompt: turn.prompt,
+        signal: signalController.signal,
+        onBlock: () => {},
+      })
+      if (signalController.signal.aborted) return
+      if (result.error) {
+        const e = result.error
+        return json(res, e.status || 502, openAiError(e.message, e.type, e.code))
+      }
+      // The engine runs its own agent loop (its tools: files, shell, ...). The
+      // API client gets the final answer as plain assistant text: internal tool
+      // calls are not forwarded, and finish_reason is always "stop".
+      const message = { role: "assistant", content: result.text || "" }
+      if (result.reasoning) message.reasoning_content = result.reasoning
+      return json(res, 200, {
+        id: ids.id,
+        object: "chat.completion",
+        created: ids.created,
+        model: result.model || turn.model || "",
+        choices: [{ index: 0, message, finish_reason: "stop" }],
+        usage: result.usage || { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+      })
+    } catch (err) {
+      if (signalController.signal.aborted) return
+      const e = normalizeError(isAbortSignalError(err) ? 504 : 502, String(err?.message ?? err))
+      return json(res, e.status, openAiError(e.message, e.type, e.code))
+    }
+  }
+
+  res.writeHead(200, {
+    "content-type": "text/event-stream; charset=utf-8",
+    "cache-control": "no-cache, no-transform",
+    connection: "keep-alive",
+    "x-accel-buffering": "no",
+  })
+  res.flushHeaders?.()
+  res.socket?.setNoDelay(true)
+  let modelLabel = modelId || turn.model || ""
+  const builder = makeOpenAiBuilder({
+    id: ids.id,
+    created: ids.created,
+    model: modelLabel,
+    includeUsage: turn.includeUsage,
+    reasoning: turn.reasoning,
+    send: (payload) => sseSend(res, null, payload),
+  })
+  const heartbeat = setInterval(() => {
+    if (!res.writableEnded) res.write(": keep-alive\n\n")
+  }, 15_000)
+  const onAbort = () => {
+    clearInterval(heartbeat)
+    if (!res.writableEnded) res.end()
+  }
+  res.on("close", onAbort)
+  builder.start()
+  try {
+    const onBlock = bindBlockStream(builder, { reasoning: turn.reasoning })
+    const result = await runCompletion({
+      endpoint: endpoint.url,
+      auth,
+      workspace,
+      model: modelId,
+      variant,
+      agent: turn.agent,
+      skills: turn.skills,
+      prompt: turn.prompt,
+      signal: signalController.signal,
+      onBlock,
+    })
+    if (result.model) modelLabel = result.model
+    if (result.error) {
+      builder.fail(result.error)
+    } else if (result.aborted || signalController.signal.aborted) {
+      // client closed the connection; nothing more to send
+    } else {
+      builder.usage(result.usage)
+      builder.finish("stop")
+    }
+  } catch (err) {
+    if (signalController.signal.aborted) {
+      // client disconnected: clean close only
+    } else {
+      const e = normalizeError(502, String(err?.message ?? err))
+      builder.fail(e)
+    }
+  } finally {
+    clearInterval(heartbeat)
+    res.removeListener("close", onAbort)
+    if (!res.writableEnded) res.end()
+  }
+}
+
+async function bridgeMessages(req, res, body) {
+  const turn = adapterAnthropic(body)
+  // Same rule as OpenAI: tool results alone are a valid harness-mode request.
+  const wantsTools = Array.isArray(body?.tools) && body.tools.length > 0
+  if (!wantsTools && !turn.prompt) return json(res, 400, anthropicError("messages must contain at least one non-empty message."))
+  const model = await bridgeModelOr404(turn.model, res, "anthropic", turn.effort || "")
+  if (model === undefined) return
+  const modelId = model?.id ?? null
+  const variant = model?.variant ?? ""
+  const ids = freshIds("msg")
+  const workspace = defaultWorkspace(workdir)
+  const signalController = new AbortController()
+  res.on("close", () => {
+    if (!res.writableEnded) signalController.abort()
+  })
+
+  if (wantsTools) {
+    return bridgeMessagesHarness(res, body, turn, modelId, variant, ids, signalController)
+  }
+
+  if (!turn.stream) {
+    try {
+      const result = await runCompletion({
+        endpoint: endpoint.url,
+        auth,
+        workspace,
+        model: modelId,
+        variant,
+        agent: turn.agent,
+        skills: turn.skills,
+        prompt: turn.prompt,
+        signal: signalController.signal,
+        onBlock: () => {},
+      })
+      if (signalController.signal.aborted) return
+      if (result.error) {
+        const e = result.error
+        return json(res, e.status || 502, anthropicError(e.message, e.type, e.code))
+      }
+      // The engine's own agent loop runs its internal tools; the client only
+      // receives the final answer as thinking + text content.
+      const content = []
+      if (result.reasoning) content.push({ type: "thinking", thinking: result.reasoning })
+      if (result.text) content.push({ type: "text", text: result.text })
+      const usage = result.usage || {}
+      return json(res, 200, {
+        id: ids.id,
+        type: "message",
+        role: "assistant",
+        content,
+        model: result.model || turn.model || "",
+        stop_reason: "end_turn",
+        stop_sequence: null,
+        usage: {
+          input_tokens: usage.prompt_tokens ?? 0,
+          output_tokens: usage.completion_tokens ?? 0,
+        },
+      })
+    } catch (err) {
+      if (signalController.signal.aborted) return
+      const e = normalizeError(isAbortSignalError(err) ? 504 : 502, String(err?.message ?? err))
+      return json(res, e.status, anthropicError(e.message, e.type, e.code))
+    }
+  }
+
+  res.writeHead(200, {
+    "content-type": "text/event-stream; charset=utf-8",
+    "cache-control": "no-cache, no-transform",
+    connection: "keep-alive",
+    "x-accel-buffering": "no",
+  })
+  res.flushHeaders?.()
+  res.socket?.setNoDelay(true)
+  const builder = makeAnthropicBuilder({
+    id: ids.id,
+    model: modelId || turn.model || "",
+    send: (event, payload) => sseSend(res, event, payload),
+  })
+  const heartbeat = setInterval(() => {
+    if (!res.writableEnded) res.write(": keep-alive\n\n")
+  }, 15_000)
+  const onAbort = () => {
+    clearInterval(heartbeat)
+    if (!res.writableEnded) res.end()
+  }
+  res.on("close", onAbort)
+  builder.start()
+  try {
+    const onBlock = bindBlockStream(builder, { reasoning: turn.reasoning })
+    const result = await runCompletion({
+      endpoint: endpoint.url,
+      auth,
+      workspace,
+      model: modelId,
+      variant,
+      agent: turn.agent,
+      skills: turn.skills,
+      prompt: turn.prompt,
+      signal: signalController.signal,
+      onBlock,
+    })
+    if (result.error) {
+      builder.fail(result.error)
+    } else if (result.aborted || signalController.signal.aborted) {
+      // client disconnected
+    } else {
+      builder.usage(result.usage)
+      builder.finish("end_turn")
+    }
+  } catch (err) {
+    if (!signalController.signal.aborted) {
+      const e = normalizeError(502, String(err?.message ?? err))
+      builder.fail(e)
+    }
+  } finally {
+    clearInterval(heartbeat)
+    res.removeListener("close", onAbort)
+    if (!res.writableEnded) res.end()
+  }
+}
+
+async function handleBridge(req, res, url) {
+  bridgeCors(res)
+  if (req.method === "OPTIONS") {
+    res.writeHead(204)
+    return res.end()
+  }
+  if (!hostAllowed(req.headers.host)) {
+    return json(res, 403, openAiError("unexpected Host header", "invalid_request_error", "forbidden_host"))
+  }
+  if (url.pathname === "/health" && req.method === "GET") {
+    // Health is open: clients probe the base URL before they have a key.
+    let engineOk = false
+    try {
+      const r = await fetch(`${endpoint.url}/api/model`, {
+        headers: { ...auth },
+        signal: AbortSignal.timeout(1500),
+      })
+      engineOk = r.ok
+    } catch {}
+    return json(res, engineOk ? 200 : 503, {
+      ok: engineOk,
+      service: "opencode-chat",
+      version: { panel: APP_VERSION, engine: engineVersion || "?" },
+      engine: { ok: engineOk, url: endpoint.url },
+      relay: { enabled: Boolean(getPublicState().enabled), active: getPublicState().active },
+      uptimeSeconds: Math.floor((Date.now() - SERVER_STARTED_AT) / 1000),
+      bridge: { enabled: (await currentBridgeState()).enabled },
+    })
+  }
+  const state = await currentBridgeState()
+  if (!state.enabled) {
+    return json(res, 503, openAiError("The API bridge is turned off in the panel settings.", "service_unavailable"))
+  }
+  if (!bridgeAuthorized(req, state)) {
+    res.setHeader("www-authenticate", 'Bearer realm="opencode-chat"')
+    const body = url.pathname === "/v1/messages"
+      ? anthropicError("Invalid API key.", "authentication_error", "invalid_api_key")
+      : openAiError("Invalid API key.", "authentication_error", "invalid_api_key")
+    return json(res, 401, body)
+  }
+
+  if (url.pathname === "/v1/models" && req.method === "GET") {
+    try {
+      const models = await listBridgeModels(endpoint.url, auth)
+      return json(res, 200, { object: "list", data: models })
+    } catch (err) {
+      return json(res, 502, openAiError(String(err?.message ?? err), "api_error"))
+    }
+  }
+
+  if (url.pathname === "/v1/chat/completions" && req.method === "POST") {
+    let body
+    try {
+      body = JSON.parse((await readBody(req, BRIDGE_BODY_LIMIT)) ?? "{}")
+    } catch (err) {
+      if (err?.statusCode === 413) return json(res, 413, openAiError("Request body is too large.", "invalid_request_error", "payload_too_large"))
+      return json(res, 400, openAiError("Request body must be JSON."))
+    }
+    return await bridgeChatCompletions(req, res, body)
+  }
+
+  if (url.pathname === "/v1/messages" && req.method === "POST") {
+    let body
+    try {
+      body = JSON.parse((await readBody(req, BRIDGE_BODY_LIMIT)) ?? "{}")
+    } catch (err) {
+      if (err?.statusCode === 413) return json(res, 413, anthropicError("Request body is too large.", "invalid_request_error", "payload_too_large"))
+      return json(res, 400, anthropicError("Request body must be JSON."))
+    }
+    return await bridgeMessages(req, res, body)
+  }
+
+  return json(res, 404, openAiError(`Unknown endpoint: ${url.pathname}`, "invalid_request_error", "not_found"))
+}
+
 let vite
 const server = http.createServer(async (req, res) => {
   applySecurityHeaders(res)
-  if (!guardRequest(req, res)) return
   const url = new URL(req.url, "http://localhost")
+  if (url.pathname === "/v1" || url.pathname.startsWith("/v1/") || url.pathname === "/health") {
+    return await handleBridge(req, res, url)
+  }
+  if (!guardRequest(req, res)) return
   try {
     const appPath =
       url.pathname === "/oc/__config" || url.pathname.startsWith("/oc/app/")
@@ -1370,6 +2002,7 @@ const server = http.createServer(async (req, res) => {
         : url.pathname
     if (url.pathname.startsWith("/oc/") && appPath === url.pathname) return await proxy(req, res)
     if (appPath === "/__config") {
+      setStaleCodeHint(relayCodeMtime() > SERVER_STARTED_AT)
       // نسخه هر بار در پس‌زمینه تازه می‌شود تا بعد از upgrade/restart، UI نسخهٔ
       // کهنهٔ زمان راه‌اندازی سرور را نشان ندهد. خودِ پاسخ هرگز منتظر موتور
       // نمی‌ماند تا تشخیص «قبلاً در حال اجراست» سریع و قطعی باشد.
@@ -1379,6 +2012,8 @@ const server = http.createServer(async (req, res) => {
         upstream: endpoint.url,
         version: engineVersion,
         dev: !prod,
+        staleCode: relayCodeMtime() > SERVER_STARTED_AT,
+        startedAt: SERVER_STARTED_AT,
       })
     }
 
@@ -1468,9 +2103,6 @@ const server = http.createServer(async (req, res) => {
       } catch {
         return json(res, 400, { error: "bad json body" })
       }
-      // The composer sends every attachment as a base64 data URL. Images keep
-      // their old path, but text files, PDFs, archives and other documents are
-      // accepted too so the "+" button can attach anything the engine can read.
       const dataUrl = typeof body?.dataUrl === "string" ? body.dataUrl : ""
       const comma = dataUrl.indexOf(",")
       if (!dataUrl.startsWith("data:") || comma < 0) {
@@ -1716,10 +2348,25 @@ const server = http.createServer(async (req, res) => {
       }
       const targetUrl = `${scheme}://${hostAndPath}${url.search}`
       const bodyBuf = await readBody(req, API_BODY_LIMIT)
+      // Abort the upstream relay request as soon as the browser/engine drops
+      // the connection (Stop button or closed tab), so no relay request stays
+      // alive and keeps burning quota after the client is gone.
+      const gatewayController = new AbortController()
+      res.on("close", () => {
+        if (!res.writableEnded) gatewayController.abort()
+      })
       let upstream
       try {
-        upstream = await forwardViaRelays(targetUrl, req.method || "GET", req.headers, bodyBuf, requestLang(req))
+        upstream = await forwardViaRelays(
+          targetUrl,
+          req.method || "GET",
+          req.headers,
+          bodyBuf,
+          requestLang(req),
+          gatewayController.signal,
+        )
       } catch (err) {
+        if (gatewayController.signal.aborted) return
         return json(res, 502, {
           error: {
             message: pick(
@@ -1745,131 +2392,16 @@ const server = http.createServer(async (req, res) => {
       if (!upstream.body) return res.end()
       try {
         for await (const chunk of upstream.body) {
-          if (res.writableEnded) break
+          if (res.writableEnded || gatewayController.signal.aborted) break
           res.write(chunk)
         }
       } catch {}
+      if (gatewayController.signal.aborted) await upstream.body.cancel?.().catch(() => {})
       return res.end()
     }
 
     if (appPath === "/app/relays" && req.method === "GET") {
       return json(res, 200, getPublicState())
-    }
-
-    if (appPath === "/app/relays/psiphon/status" && req.method === "GET") {
-      const state = getPublicState()
-      return json(res, 200, { ok: true, status: state.psiphon, state })
-    }
-
-    if (appPath === "/app/relays/psiphon/settings" && req.method === "POST") {
-      if (!requireJson(req, res)) return
-      const raw = await readBody(req, CONFIG_BODY_LIMIT)
-      let body
-      try {
-        body = JSON.parse(raw ?? "{}")
-      } catch {
-        return json(res, 400, { error: "bad json body" })
-      }
-      try {
-        const status = await psiphonSetSettings(body, requestLang(req))
-        await syncRelaysToEngine()
-        return json(res, 200, { ok: true, status, state: getPublicState() })
-      } catch (err) {
-        return json(res, 400, { error: String(err?.message ?? err), state: getPublicState() })
-      }
-    }
-
-    if (appPath === "/app/relays/psiphon/connect" && req.method === "POST") {
-      if (!requireJson(req, res)) return
-      try {
-        const status = await psiphonConnect(requestLang(req))
-        await syncRelaysToEngine()
-        return json(res, 200, { ok: true, status, state: getPublicState() })
-      } catch (err) {
-        return json(res, 400, { error: String(err?.message ?? err), state: getPublicState() })
-      }
-    }
-
-    if (appPath === "/app/relays/psiphon/disconnect" && req.method === "POST") {
-      if (!requireJson(req, res)) return
-      try {
-        const status = await psiphonDisconnect(requestLang(req))
-        await syncRelaysToEngine()
-        return json(res, 200, { ok: true, status, state: getPublicState() })
-      } catch (err) {
-        return json(res, 400, { error: String(err?.message ?? err), state: getPublicState() })
-      }
-    }
-
-    if (appPath === "/app/relays/psiphon/update" && req.method === "POST") {
-      if (!requireJson(req, res)) return
-      try {
-        const status = await psiphonUpdateServers(requestLang(req))
-        return json(res, 200, { ok: true, status, state: getPublicState() })
-      } catch (err) {
-        return json(res, 400, { error: String(err?.message ?? err), state: getPublicState() })
-      }
-    }
-
-    if (appPath === "/app/relays/psiphon/renew" && req.method === "POST") {
-      if (!requireJson(req, res)) return
-      const raw = await readBody(req, CONFIG_BODY_LIMIT)
-      let body
-      try {
-        body = JSON.parse(raw ?? "{}")
-      } catch {
-        return json(res, 400, { error: "bad json body" })
-      }
-      try {
-        const changed = await psiphonRenew(String(body?.region || ""), requestLang(req), false, String(body?.scope || ""))
-        return json(res, 200, { ok: true, changed, state: getPublicState() })
-      } catch (err) {
-        return json(res, 400, { error: String(err?.message ?? err), state: getPublicState() })
-      }
-    }
-
-    if (appPath === "/app/relays/psiphon/test" && req.method === "POST") {
-      if (!requireJson(req, res)) return
-      const raw = await readBody(req, CONFIG_BODY_LIMIT)
-      let body
-      try {
-        body = JSON.parse(raw ?? "{}")
-      } catch {
-        return json(res, 400, { error: "bad json body" })
-      }
-      const lang = requestLang(req)
-      const region = String(body?.region || body?.id || "").replace(/^psiphon:/i, "").toUpperCase()
-      try {
-        const results = region
-          ? [{ region, ...(await psiphonTestRegion(region, lang)) }]
-          : await psiphonTestAll(lang)
-        return json(res, 200, { ok: true, results, state: getPublicState() })
-      } catch (err) {
-        return json(res, 400, { error: String(err?.message ?? err), state: getPublicState() })
-      }
-    }
-
-    if (appPath === "/app/relays/psiphon/probe" && req.method === "POST") {
-      if (!requireJson(req, res)) return
-      const raw = await readBody(req, CONFIG_BODY_LIMIT)
-      let body
-      try {
-        body = JSON.parse(raw ?? "{}")
-      } catch {
-        return json(res, 400, { error: "bad json body" })
-      }
-      const lang = requestLang(req)
-      const region = String(body?.region || body?.id || "").replace(/^psiphon:/i, "").toUpperCase()
-      try {
-        const result = await psiphonProbeRegion(region, lang)
-        return json(res, 200, { ok: true, result, state: getPublicState() })
-      } catch (err) {
-        return json(res, 400, { error: String(err?.message ?? err), state: getPublicState() })
-      }
-    }
-
-    if (appPath === "/app/relays/sources" && req.method === "GET") {
-      return json(res, 200, getRelaySources())
     }
 
     if (appPath === "/app/relays/config" && req.method === "POST") {
@@ -1899,26 +2431,21 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    if (appPath === "/app/relays/add" && req.method === "POST") {
-      if (!requireJson(req, res)) return
-      const raw = await readBody(req, CONFIG_BODY_LIMIT)
-      const body = JSON.parse(raw ?? "{}")
-      try {
-        const entry = await addCustomRelay({ ...body, lang: requestLang(req) })
-        await syncRelaysToEngine()
-        return json(res, 200, { ok: true, relay: entry, state: getPublicState() })
-      } catch (err) {
-        return json(res, 400, { error: String(err?.message ?? err) })
-      }
-    }
-
     if (appPath === "/app/relays/test" && req.method === "POST") {
       if (!requireJson(req, res)) return
       const raw = await readBody(req, CONFIG_BODY_LIMIT)
       const body = JSON.parse(raw ?? "{}")
       try {
-        const result = await testRelayById(String(body?.id || ""), requestLang(req))
-        return json(res, 200, { ...result, state: getPublicState() })
+        // The test sends one real completion through the relay, not just a
+        // reachability check: a limited relay still serves the model list.
+        const test = await relayTestModel()
+        const result = await testRelayById(String(body?.id || ""), requestLang(req), test)
+        return json(res, 200, {
+          ...result,
+          testModel: test.model,
+          testReasoningEffort: test.reasoningEffort || "",
+          state: getPublicState(),
+        })
       } catch (err) {
         return json(res, 400, { error: String(err?.message ?? err), state: getPublicState() })
       }
@@ -1941,9 +2468,28 @@ const server = http.createServer(async (req, res) => {
       const raw = await readBody(req, CONFIG_BODY_LIMIT)
       const body = JSON.parse(raw ?? "{}")
       try {
-        deleteRelayById(String(body?.id || ""), requestLang(req))
+        const removed = await deleteRelayById(String(body?.id || ""), requestLang(req))
         await syncRelaysToEngine()
-        return json(res, 200, { ok: true, state: getPublicState() })
+        return json(res, 200, { ok: true, removed, state: getPublicState() })
+      } catch (err) {
+        return json(res, 400, { error: String(err?.message ?? err) })
+      }
+    }
+
+    // Several relays at once. Each one takes the single-delete path (platform
+    // copy first, a refused relay stays listed); the response reports every
+    // relay so the panel can say exactly which ones were deleted or kept.
+    if (appPath === "/app/relays/delete-batch" && req.method === "POST") {
+      if (!requireJson(req, res)) return
+      const raw = await readBody(req, CONFIG_BODY_LIMIT)
+      const body = JSON.parse(raw ?? "{}")
+      if (!Array.isArray(body?.ids)) {
+        return json(res, 400, { error: "ids must be an array of relay ids." })
+      }
+      try {
+        const results = await deleteRelaysById(body.ids, requestLang(req))
+        await syncRelaysToEngine()
+        return json(res, 200, { ok: true, results, state: getPublicState() })
       } catch (err) {
         return json(res, 400, { error: String(err?.message ?? err) })
       }
@@ -2002,12 +2548,64 @@ const server = http.createServer(async (req, res) => {
       return
     }
 
+    if (appPath === "/app/api-bridge" && req.method === "GET") {
+      const state = await currentBridgeState()
+      return json(res, 200, { ok: true, ...publicBridgeState(state, `http://127.0.0.1:${PORT}`) })
+    }
+
+    if (appPath === "/app/api-bridge" && req.method === "POST") {
+      if (!requireJson(req, res)) return
+      let body
+      try {
+        body = JSON.parse((await readBody(req, CONFIG_BODY_LIMIT)) ?? "{}")
+      } catch {
+        return json(res, 400, { error: "bad json body" })
+      }
+      bridgeState = await updateBridgeState(root, body)
+      return json(res, 200, { ok: true, ...publicBridgeState(bridgeState, `http://127.0.0.1:${PORT}`) })
+    }
+
     if (appPath === "/app/exit" && req.method === "POST") {
       if (!requireLocalHeader(req, res)) return
       // پاسخ را کامل می‌فرستیم و بعد سرور و موتور را می‌بندیم؛ این کار از
       // خطای شبکه در مرورگر هنگام خاموش‌شدن سرویس جلوگیری می‌کند.
       json(res, 200, { ok: true, stopping: true })
       setTimeout(() => void shutdown("exit requested from the panel", 0), 150)
+      return
+    }
+
+    if (appPath === "/app/panel/restart" && req.method === "POST") {
+      if (!requireLocalHeader(req, res)) return
+      if (!requireJson(req, res)) return
+      // داخل این هندلر نام url به آدرس درخواست اشاره می‌کند، پس آدرس پنل را
+      // جدا می‌سازیم؛ وگرنه نمونهٔ بعدی روی پورت پیش‌فرض بالا می‌آید.
+      const panelUrl = `http://127.0.0.1:${PORT}`
+      const forwarded = process.argv
+        .slice(2)
+        .filter((arg) => arg !== "--open" && !arg.startsWith("--dir="))
+      const dirArgs = workdir ? [`--dir=${workdir}`] : []
+      const args = [String(process.pid), panelUrl, ...forwarded, ...dirArgs]
+      json(res, 200, { ok: true, restarting: true, url: panelUrl })
+      relaunching = true
+      // نگهبان باید قبل از مرگ این پروسه خاموش شود؛ وگرنه در فاصلهٔ بین دو
+      // نمونه، نبودِ PID والد را می‌بیند و موتور را می‌کشد.
+      try {
+        engineWatcher?.kill()
+      } catch {}
+      engineWatcher = null
+      setTimeout(() => {
+        try {
+          spawn(process.execPath, [path.join(root, "tools", "restart-panel.mjs"), ...args], {
+            cwd: root,
+            detached: true,
+            windowsHide: true,
+            stdio: "ignore",
+          })
+            .on("error", () => {})
+            .unref()
+        } catch {}
+        setTimeout(() => void shutdown("panel restart requested", 0), 120)
+      }, 120)
       return
     }
 
@@ -2099,9 +2697,7 @@ function findFreePort(start) {
   })
 }
 
-// ---------------------------------------------------------------------------
 // چرخهٔ عمر موتور
-//
 // موتور با detached:true اجرا می‌شود و به همین دلیل با بستن پنجرهٔ CMD زنده
 // می‌ماند. این بخش تضمین می‌کند با خروج برنامه، سرویس و فرزندانش (مثل bun)
 // هم بسته شوند. OPENCODE_CHAT_KEEP_ENGINE=1 برای اشتراک با TUI مفید است.
@@ -2109,6 +2705,7 @@ let engineCleanupEnabled = false
 let engineCleanupDone = false
 let shuttingDown = false
 let engineWatcher = null
+let relaunching = false
 
 function startEngineWatchdog() {
   if (process.env.OPENCODE_CHAT_KEEP_ENGINE === "1" || engineWatcher) return
@@ -2141,13 +2738,22 @@ async function shutdown(reason, code = 0) {
   if (shuttingDown) return
   shuttingDown = true
   removeLaunchStatus()
-  psiphonSetListener(undefined)
-  await psiphonStop().catch((error) => {
-    console.warn(`openchat: tunnel stop failed: ${error?.message ?? error}`)
-  })
+  if (relaunching) {
+    // ری‌استارت پنل: موتور باید زنده بماند، پس نه Service.stop نه kill.
+    console.log(`\n  openchat: ${reason}; restarting the panel and keeping the engine alive…`)
+    try {
+      server.close()
+    } catch {}
+    try {
+      server.closeAllConnections?.()
+    } catch {}
+    engineCleanupDone = true
+    try {
+      engineWatcher?.kill()
+    } catch {}
+    process.exit(code)
+  }
   if (!engineCleanupEnabled && !engineStartedByApp) {
-    // A duplicate/failed instance that never owned the engine must leave the
-    // primary instance's service untouched.
     process.exit(code)
   }
   console.log(`\n  openchat: ${reason}; stopping the OpenCode engine${engineStartedByApp ? "" : " (shared service)"}…`)
@@ -2199,26 +2805,15 @@ let toolsReconnectScheduled = false
 function onListening() {
   console.log(`\n  opencode-chat  ${url}`)
   console.log(`  engine         ${endpoint.url} (v${info.version})`)
-  console.log(`  working dir    ${workdir}`)
+  console.log(`  working dir    ${workdir || "(no project selected — add one in the Projects dialog)"}`)
   console.log(`\n  close this window or use Exit in the panel to stop everything (the engine is stopped too).\n`)
   engineCleanupEnabled = true
   startEngineWatchdog()
   writeLaunchStatus()
-  // تونل فقط بعد از گرفتن پورت اصلی بالا می‌آید؛ نمونهٔ تکراری که با
-  // EADDRINUSE خارج می‌شود نباید پروسهٔ تونل جداگانه بسازد.
-  void psiphonStart().catch((error) => {
-    console.warn(`openchat: tunnel start failed: ${error?.message ?? error}`)
-  })
   if (shouldOpen) setTimeout(openBrowser, 300)
-  // Reconnect once after the engine's tool registry has settled. The initial
-  // MCP handshake can happen before that registry subscribes to ToolsChanged,
-  // leaving the model with an empty tool catalog until a manual reconnect.
   if (!toolsReconnectScheduled) {
     toolsReconnectScheduled = true
     const reconnectWhenIdle = async () => {
-      // Never interrupt a run that was already in progress when the app
-      // started. If one is active, leave the current connection alone; the
-      // Tools tab has a manual Reconnect button for that case.
       if (await hasRunningSessions()) {
         console.log("openchat: tools reconnect skipped because a session is running")
         return
@@ -2262,10 +2857,10 @@ server.on("error", async (err) => {
   }
   console.warn(`\n  port ${PORT} is used by another program - continuing on ${free} instead.`)
   PORT = free
-  url = `http://127.0.0.1:${PORT}`
+  url = `http://${HOST === "0.0.0.0" || HOST === "::" ? "127.0.0.1" : HOST}:${PORT}`
   // مسیر رله‌ها باید به پورت جدید اشاره کند، نه پورت قبلی.
   await syncRelaysToEngine().catch(() => {})
-  server.listen(PORT, "127.0.0.1")
+  server.listen(PORT, HOST)
 })
 
-server.listen(PORT, "127.0.0.1")
+server.listen(PORT, HOST)

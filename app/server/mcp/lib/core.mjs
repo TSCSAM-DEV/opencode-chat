@@ -109,14 +109,30 @@ export async function writeTextFile(file, content, options = {}) {
   }
   const text = String(content ?? "")
   if (text.length > MAX_JSON) throw new ToolError("content is too large", "TOO_LARGE")
-  await fsp.writeFile(target, text, "utf8")
+  // Write to a sibling temp file and rename, so a crash or a full disk never
+  // leaves a half-written file behind. Same pattern as memory.mjs.
+  const tmp = `${target}.tmp-${process.pid}-${Date.now()}`
+  try {
+    await fsp.writeFile(tmp, text, "utf8")
+    await fsp.rename(tmp, target)
+  } catch (error) {
+    await fsp.unlink(tmp).catch(() => {})
+    throw error
+  }
   return { path: target, bytes: Buffer.byteLength(text), lines: text.split(/\r?\n/).length }
 }
 
 export async function writeBinaryFile(file, buffer) {
   const target = resolvePath(file, { createParent: true })
   const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer)
-  await fsp.writeFile(target, buf)
+  const tmp = `${target}.tmp-${process.pid}-${Date.now()}`
+  try {
+    await fsp.writeFile(tmp, buf)
+    await fsp.rename(tmp, target)
+  } catch (error) {
+    await fsp.unlink(tmp).catch(() => {})
+    throw error
+  }
   return { path: target, bytes: buf.length }
 }
 
@@ -294,13 +310,24 @@ export async function walkFiles(root, options = {}) {
 export async function searchFiles(root, pattern, options = {}) {
   const { maxResults = 200, content = true, regex = false, ignoreCase = true, maxFileBytes = 2_000_000 } = options
   const files = await walkFiles(root, { maxFiles: options.maxFiles ?? 4000 })
-  const matchName = regex
-    ? new RegExp(pattern, ignoreCase ? "i" : "")
-    : globToRegExp(pattern.includes("*") || pattern.includes("?") ? pattern : `*${pattern}*`)
+  // Compile the regex once, with a clear error for a bad pattern, instead of
+  // rebuilding it for every line of every file.
+  let nameRe = null
+  let contentRe = null
+  if (regex) {
+    try {
+      contentRe = new RegExp(pattern, ignoreCase ? "i" : "")
+    } catch (error) {
+      throw new ToolError(`invalid regular expression: ${error?.message ?? error}`, "BAD_PATTERN")
+    }
+    nameRe = contentRe
+  } else {
+    nameRe = globToRegExp(pattern.includes("*") || pattern.includes("?") ? pattern : `*${pattern}*`)
+  }
   const results = []
   for (const file of files) {
     if (results.length >= maxResults) break
-    if (matchName.test(file.name) || matchName.test(file.relative)) {
+    if (nameRe.test(file.name) || nameRe.test(file.relative)) {
       results.push({ ...file, match: "name" })
       continue
     }
@@ -316,7 +343,7 @@ export async function searchFiles(root, pattern, options = {}) {
     const needle = pattern.toLowerCase()
     for (let i = 0; i < lines.length; i++) {
       const hay = ignoreCase ? lines[i].toLowerCase() : lines[i]
-      const hit = regex ? new RegExp(pattern, ignoreCase ? "i" : "").test(lines[i]) : hay.includes(needle)
+      const hit = contentRe ? contentRe.test(lines[i]) : hay.includes(needle)
       if (hit) {
         results.push({ ...file, match: "content", line: i + 1, text: lines[i].slice(0, 300) })
         break
@@ -481,7 +508,14 @@ export async function readJson(file, fallback) {
 
 export async function writeJson(file, value) {
   const target = resolvePath(file, { createParent: true })
-  await fsp.writeFile(target, JSON.stringify(value, null, 2) + "\n", "utf8")
+  const tmp = `${target}.tmp-${process.pid}-${Date.now()}`
+  try {
+    await fsp.writeFile(tmp, JSON.stringify(value, null, 2) + "\n", "utf8")
+    await fsp.rename(tmp, target)
+  } catch (error) {
+    await fsp.unlink(tmp).catch(() => {})
+    throw error
+  }
   return target
 }
 

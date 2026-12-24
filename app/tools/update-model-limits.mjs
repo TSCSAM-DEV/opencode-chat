@@ -29,7 +29,7 @@ const MODELS_DEV_URL = "https://models.dev/api.json"
 const VERIFIED = {}
 
 // پرووایدرهایی که کاتالوگ کاملشان از models.dev گرفته می‌شود.
-const FULL_PROVIDERS = ["opencode", "agentrouter"]
+const FULL_PROVIDERS = ["opencode"]
 
 // برای بقیهٔ پرووایدرها فقط مدل‌های شاخص ثبت می‌شوند تا فایل قابل مرور بماند.
 // (موتور برای بقیهٔ مدل‌ها خودش دادهٔ درست را از models.dev می‌گیرد.)
@@ -61,7 +61,6 @@ const PROVIDER_SOURCE = {
     url: OPENCODE_MODELS_URL,
     label: "کاتالوگ رسمی OpenCode Console",
   },
-  agentrouter: { url: MODELS_DEV_URL, label: "models.dev" },
   zai: { url: "https://docs.z.ai/guides/llm", label: "مستندات Z.ai" },
   zhipuai: { url: "https://docs.z.ai/guides/llm", label: "مستندات Z.ai" },
   deepseek: { url: "https://api-docs.deepseek.com", label: "مستندات DeepSeek" },

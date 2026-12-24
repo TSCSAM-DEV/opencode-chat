@@ -594,8 +594,11 @@ const ConnectionStatusChip = memo(function ConnectionStatusChip({
 
   const now = Date.now()
   const enabledRelays = (state?.relays ?? []).filter((r) => r.enabled !== false)
+  // A relay under test is neither: it is left out until the model has answered.
+  const testingRelays = enabledRelays.filter((r) => r.status === "testing")
   const healthyRelays = enabledRelays.filter(
     (r) =>
+      r.status !== "testing" &&
       r.status !== "unreachable" &&
       r.status !== "auth_error" &&
       (r.cooldownUntil || 0) <= now &&
@@ -611,15 +614,6 @@ const ConnectionStatusChip = memo(function ConnectionStatusChip({
     enabledRelays[0] ??
     null
   const route = state?.lastRouteInfo
-  const tunnel = state?.psiphon
-  const tunnelRunning = tunnel?.config.enabled ? tunnel.running : 0
-  const tunnelLive = tunnel?.config.enabled ? tunnel.live : 0
-  const activeTunnelRegion =
-    tunnel?.regions.find((r) => r.state === "ready" && r.exitIp)?.region ||
-    tunnel?.regions.find((r) => r.state === "ready")?.region ||
-    ""
-  const activeTunnelStatus = tunnel?.regions.find((r) => r.region === activeTunnelRegion)
-
   let mode: "relay" | "direct" | "blocked" | "warn" = "direct"
   let label = t("Direct connection (Direct)")
   let subLabel = connected ? t("Connected") : t("Disconnected")
@@ -632,28 +626,26 @@ const ConnectionStatusChip = memo(function ConnectionStatusChip({
     mode = "blocked"
     label = route.status === 429 ? t("Blocked / rate limited (429)") : t("Error / blocked")
     subLabel = route.mode === "direct" ? t("Direct connection") : route.relayName || t("Relay")
-  } else if (state?.enabled && (enabledRelays.length > 0 || tunnelRunning > 0)) {
-    const healthyRoutes = healthyRelays.length + tunnelLive
-    const totalRoutes = enabledRelays.length + tunnelRunning
+  } else if (state?.enabled && enabledRelays.length > 0) {
+    const healthyRoutes = healthyRelays.length
+    const totalRoutes = enabledRelays.length
     if (healthyRoutes > 0) {
       mode = "relay"
-      const tunnelRoute = route?.mode === "relay" && (route.platform === "psiphon" || route.relayId?.startsWith("psiphon:"))
       const currentName =
         (route?.mode === "relay" && route.relayName) ||
         activeRelay?.name ||
-        (tunnelRoute
-          ? t("Local tunnel ({region})", { region: route?.region || activeTunnelRegion })
-          : t("Cloud relay"))
+        t("Cloud relay")
       const currentIp =
         (route?.mode === "relay" && route.egress) || activeRelay?.lastEgress || ""
       label = state.rotate && totalRoutes > 1
         ? t("Rotating relay ({healthy}/{total} active)", { healthy: num(healthyRoutes), total: num(totalRoutes) })
         : t("Connected to relay: {name}", { name: currentName })
       subLabel = currentIp ? `IP: ${currentIp}` : t("Connected")
-    } else if (tunnelRunning > 0) {
-      mode = "warn"
-      label = t("Tunnel connecting…")
-      subLabel = t("Waiting for a ready exit")
+    } else if (testingRelays.length === totalRoutes) {
+      // Every relay is being tested right now: say that, not "blocked".
+      mode = "relay"
+      label = t("Testing relays…")
+      subLabel = t("{n} of {total} under test", { n: num(testingRelays.length), total: num(totalRoutes) })
     } else if (state.allowDirect) {
       mode = "warn"
       label = t("Relays blocked (429) · direct connection")
@@ -726,22 +718,18 @@ const ConnectionStatusChip = memo(function ConnectionStatusChip({
           <div className="usage-row">
             <span>{t("Current routing mode")}</span>
             <code dir="auto">
-              {state?.enabled && (enabledRelays.length > 0 || tunnelRunning > 0)
+              {state?.enabled && enabledRelays.length > 0
                 ? state.rotate
                   ? t("Automatic relay rotation")
-                  : tunnelRunning > 0 && enabledRelays.length > 0
-                    ? t("Cloud relay and local tunnel")
-                    : tunnelRunning > 0
-                      ? t("Local tunnel")
-                      : t("Cloud relay active")
+                  : t("Cloud relay active")
                 : t("Direct connection (Direct Connection)")}
             </code>
           </div>
           <div className="usage-row">
             <span>{t("Healthy routes")}</span>
             <code dir="ltr">
-              {num(healthyRelays.length + tunnelLive)} / {num(enabledRelays.length + tunnelRunning)} (
-              {t("Total: {n}", { n: num((state?.relays.length ?? 0) + (tunnel?.regions.length ?? 0)) })})
+              {num(healthyRelays.length)} / {num(enabledRelays.length)} (
+              {t("Total: {n}", { n: num(state?.relays.length ?? 0) })})
             </code>
           </div>
           {exhaustedRelays.length > 0 && (
@@ -782,40 +770,6 @@ const ConnectionStatusChip = memo(function ConnectionStatusChip({
             </>
           )}
 
-          {tunnelLive > 0 && activeTunnelRegion && (
-            <>
-              <div className="usage-sep" />
-              <div className="usage-row head">
-                <span>{t("Local tunnel route")}</span>
-              </div>
-              <div className="usage-row">
-                <span>{t("Ready regions")}</span>
-                <code dir="ltr">
-                  {num(tunnelLive)} / {num(tunnelRunning)}
-                </code>
-              </div>
-              <div className="usage-row">
-                <span>{t("Active tunnel region")}</span>
-                <code dir="ltr">{activeTunnelRegion}</code>
-              </div>
-              <div className="usage-row">
-                <span>{t("Egress IP")}</span>
-                <code dir="ltr">{activeTunnelStatus?.exitIp || t("Unknown")}</code>
-              </div>
-              {activeTunnelStatus?.latency != null && activeTunnelStatus.latency > 0 && (
-                <div className="usage-row">
-                  <span>{t("Relay ping")}</span>
-                  <code dir="ltr">{activeTunnelStatus.latency} ms</code>
-                </div>
-              )}
-              <div className="usage-row">
-                <span>{t("Address renewals")}</span>
-                <code dir="ltr">
-                  {num(activeTunnelStatus?.renewals || 0)} / {num(tunnel?.maxRenewals || 3)}
-                </code>
-              </div>
-            </>
-          )}
 
           {route && route.time > 0 && (
             <>
@@ -1065,6 +1019,14 @@ export default function App() {
   const pendingEvents = useRef<any[]>([])
   const eventSeq = useRef(0)
   const lastActiveEventAt = useRef(0)
+  // When the last terminal execution event (succeeded/failed/interrupted) was
+  // seen, so a poll response that was in flight before it cannot flip the UI
+  // back to "running" after the run has already ended.
+  const lastTerminalEventAt = useRef(0)
+  // Bumped on every session.execution.started and on every terminal event.
+  // refreshActive compares it across the poll request to detect a stale
+  // "running" answer.
+  const runGeneration = useRef(0)
   const stopRequestedAt = useRef(0)
   const flushTimer = useRef<number | null>(null)
   const sessionsRefreshTimer = useRef<number | null>(null)
@@ -1364,6 +1326,7 @@ export default function App() {
     const id = activeRef.current
     if (!id) return
     try {
+      const genBefore = runGeneration.current
       const res = await get<{ data: Record<string, { type?: string }> }>("/api/session/active")
       if (activeRef.current !== id) return
       const running = res.data?.[id]?.type === "running"
@@ -1372,6 +1335,12 @@ export default function App() {
         // اگر کاربر همین حالا توقف را زده، ممکن است پاسخ active هنوز کهنه
         // باشد؛ چند لحظه وضعیت «در حال اجرا» را برنگردان.
         if (Date.now() - stopRequestedAt.current < 2000) return
+        // A poll that was in flight when the run ended can still say "running".
+        // The run generation changes on every started/terminal event, so if it
+        // changed while this request was in flight the answer is stale: never
+        // flip the UI back to busy after the run already ended.
+        if (!was && runGeneration.current !== genBefore) return
+        if (!was && Date.now() - lastTerminalEventAt.current < 5000) return
         if (!was) {
           setBusy(true)
           busyRef.current = true
@@ -1656,7 +1625,10 @@ export default function App() {
   const createSession = useCallback(async (dirOverride?: string) => {
     setPage("chat")
     try {
-      const fallback = config?.directory
+      // A project folder is optional. Without one the session is created in the
+      // engine's own default location, and the panel keeps asking the user to
+      // add a folder instead of silently using the app's source tree.
+      const fallback = config?.directory || ""
       // React click handlers pass the event as the first argument. Ignore
       // anything that is not a real path instead of calling string methods on it.
       const override = typeof dirOverride === "string" ? dirOverride : ""
@@ -1665,19 +1637,19 @@ export default function App() {
       // فرستاده نمی‌شود؛ Session.create با 500 و بدنهٔ خالی پاسخ می‌دهد.
       if (directory && !isAbsoluteDir(directory)) {
         localStorage.removeItem("oc-workdir")
-        setWorkdir(fallback ?? "")
+        setWorkdir(fallback)
         setError(
           t("Stored path is invalid (\"{dir}\"); using \"{fallback}\".", {
             dir: directory,
-            fallback: fallback ?? t("Default folder"),
+            fallback: fallback || t("no project folder"),
           }),
         )
         directory = fallback
       }
       if (directory && directory !== fallback && !(await dirExists(directory))) {
         localStorage.removeItem("oc-workdir")
-        setWorkdir(fallback ?? "")
-        setError(t("Folder \"{dir}\" not found; using \"{fallback}\".", { dir: directory, fallback: fallback ?? "" }))
+        setWorkdir(fallback)
+        setError(t("Folder \"{dir}\" not found; using \"{fallback}\".", { dir: directory, fallback: fallback || t("no project folder") }))
         directory = fallback
       }
 
@@ -1811,6 +1783,17 @@ export default function App() {
     if (isExecutionEvent(type) && data.sessionID && data.sessionID === activeRef.current) {
       lastActiveEventAt.current = Date.now()
     }
+    // Every run start and every run end is a new generation: a poll that was
+    // in flight across this boundary must not override the new state.
+    if (
+      data.sessionID === activeRef.current &&
+      (type === "session.execution.started" ||
+        type === "session.execution.succeeded" ||
+        type === "session.execution.failed" ||
+        type === "session.execution.interrupted")
+    ) {
+      runGeneration.current += 1
+    }
     if (type === "server.connected") {
       // ممکن است بین قطع و وصل SSE چند رویداد از دست رفته باشد؛ وضعیت را از
       // موتور دوباره می‌خوانیم تا نه پیام گم شود و نه دکمه‌ها در حالت اشتباه بمانند.
@@ -1839,7 +1822,12 @@ export default function App() {
       // رویداد status ممکن است بعد از توقف کاربر با تأخیر برسد و وضعیت
       // «در حال اجرا» را برگرداند. همان پنجرهٔ ۲ ثانیه‌ای که در نظرسنجی
       // داریم، اینجا هم لازم است؛ ولی ارسال پیام تازه این زمان را صفر می‌کند.
-      const staleRunning = running && Date.now() - stopRequestedAt.current < 2000
+      // A busy status that arrives after the run already ended (or right after
+      // a terminal event) must not flip the UI back to running either.
+      const staleRunning =
+        running &&
+        (Date.now() - stopRequestedAt.current < 2000 ||
+          (!busyRef.current && Date.now() - lastTerminalEventAt.current < 2000))
       if (!staleRunning) {
         setBusy(running)
         busyRef.current = running
@@ -1896,6 +1884,14 @@ export default function App() {
         type === "session.execution.failed" ||
         type === "session.execution.interrupted"
       ) {
+        // Clear busy right here, not only through the reducer batch: if this
+        // event lands while a snapshot is being applied (or after the reducer
+        // batch was dropped), the UI would otherwise stay on "Writing the
+        // response…" until the user presses Stop.
+        lastTerminalEventAt.current = Date.now()
+        setBusy(false)
+        busyRef.current = false
+        setRetry(null)
         void refreshQueued(data.sessionID)
       }
     }
@@ -2017,6 +2013,9 @@ export default function App() {
           localStorage.removeItem("oc-workdir")
         }
 
+        // The server sends an empty directory when the launcher was started
+        // without a workspace. In that case the panel must stay project-less and
+        // ask the user to add a folder, never fall back to the app's own tree.
         const savedDir = localStorage.getItem("oc-workdir")
         if (savedDir) {
           const clean = cleanDir(savedDir)
@@ -2025,11 +2024,11 @@ export default function App() {
             if (clean !== savedDir) localStorage.setItem("oc-workdir", clean)
           } else {
             localStorage.removeItem("oc-workdir")
-            setWorkdir(cfg.directory)
-            setError(t("Saved folder not found; using \"{dir}\".", { dir: cfg.directory }))
+            setWorkdir(cfg.directory || "")
+            setError(t("Saved folder not found; using \"{dir}\".", { dir: cfg.directory || t("no project folder") }))
           }
         } else {
-          setWorkdir(cfg.directory)
+          setWorkdir(cfg.directory || "")
         }
 
         const savedModel = localStorage.getItem("oc-model")
@@ -2106,7 +2105,10 @@ export default function App() {
     if (!activeId) return
     let cancelled = false
     const tick = () => {
-      if (cancelled || document.visibilityState !== "visible") return
+      if (cancelled) return
+      // Always reconcile with the engine, even while the tab is hidden: a run
+      // that ended while the tab was in the background must not leave the
+      // composer stuck on "Writing the response…" when the user comes back.
       void refreshActive()
     }
     tick()
@@ -2739,14 +2741,11 @@ export default function App() {
         (r.cooldownUntil || 0) <= nowTs &&
         (r.exhaustedUntil || 0) <= nowTs,
     )
-    const tunnelRunning = relayState?.psiphon?.config.enabled ? relayState.psiphon.running : 0
-    const tunnelLive = relayState?.psiphon?.config.enabled ? relayState.psiphon.live : 0
     if (relayState?.lastRouteInfo?.blocked) {
       return { text: "429", tone: "blocked" as const }
     }
-    if (relayState?.enabled && (enabledRelays.length > 0 || tunnelRunning > 0)) {
-      if (healthy.length > 0 || tunnelLive > 0) return { text: t("Active"), tone: "relay" as const }
-      if (tunnelRunning > 0) return { text: t("Connecting…"), tone: "direct" as const }
+    if (relayState?.enabled && enabledRelays.length > 0) {
+      if (healthy.length > 0) return { text: t("Active"), tone: "relay" as const }
       return { text: t("Relay blocked"), tone: "blocked" as const }
     }
     return { text: t("Direct connection"), tone: "direct" as const }
@@ -3170,13 +3169,13 @@ export default function App() {
 
       {settingsOpen && (
         <Suspense fallback={<div className="lazy-fallback">{t("Loading settings…")}</div>}>
-          <Settings onClose={closeSettings} onChanged={settingsChanged} />
+          <Settings onClose={closeSettings} onChanged={settingsChanged} engineVersion={config?.version} />
         </Suspense>
       )}
 
       {updateOpen && (
         <div className="settings-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) closeUpdate() }}>
-          <Suspense fallback={<div className="lazy-fallback">{t("Loading updateâ?▌")}</div>}>
+          <Suspense fallback={<div className="lazy-fallback">{t("Loading update…")}</div>}>
             <UpdatePanel
               version={config?.version}
               available={updateAvailable}

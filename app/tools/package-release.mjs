@@ -36,6 +36,8 @@ const SKIP_FILES = new Set([
   // Local user data: provider definitions contain API keys and must never be
   // shipped in a source release.
   "custom-providers.json",
+  // Holds the live API-bridge token; a fresh one is generated on first start.
+  "api-bridge.json",
 ])
 const SKIP_EXT = new Set([".log", ".tsbuildinfo", ".zip", ".tmp"])
 

@@ -3,6 +3,7 @@ import { appGet, appPost, del, get, patch, post } from "../lib/api"
 import type { AgentInfo, ConfigEntry, McpEntry, PluginEntry, SavedPermission } from "../lib/types"
 import { ModelLimitsPanel } from "./LimitsPanel"
 import { CustomProviders } from "./CustomProviders"
+import { About } from "./About"
 import { LANGUAGES, useI18n } from "../lib/i18n"
 
 // The providers tab is heavy; load it only when it is opened.
@@ -10,7 +11,7 @@ const Providers = lazy(() => import("./Providers").then((m) => ({ default: m.Pro
 
 const EXCLUDED = new Set(["theme", "keybinds", "tooltips", "$schema"])
 
-type TabKey = "general" | "providers" | "custom" | "limits" | "perms" | "tools" | "mcp" | "plugins" | "advanced"
+type TabKey = "general" | "providers" | "custom" | "limits" | "perms" | "tools" | "mcp" | "plugins" | "api" | "advanced" | "about"
 
 const TABS: { key: TabKey; label: string }[] = [
   { key: "general", label: "General" },
@@ -21,7 +22,9 @@ const TABS: { key: TabKey; label: string }[] = [
   { key: "tools", label: "Tools" },
   { key: "mcp", label: "MCP servers" },
   { key: "plugins", label: "Plugins" },
+  { key: "api", label: "API / Connect" },
   { key: "advanced", label: "Advanced" },
+  { key: "about", label: "About" },
 ]
 
 function title(v: any) {
@@ -50,9 +53,11 @@ function removedPaths(base: any, next: any, prefix: string[] = []): string[][] {
 export function Settings({
   onClose,
   onChanged,
+  engineVersion,
 }: {
   onClose: () => void
   onChanged?: () => void
+  engineVersion?: string
 }) {
   const { t, lang, setLang, dir } = useI18n()
   const [tab, setTab] = useState<TabKey>("general")
@@ -278,6 +283,8 @@ export function Settings({
           {tab === "tools" && <ToolsPanel />}
           {tab === "mcp" && <Mcp cfg={cfg} reload={loadConfig} />}
           {tab === "plugins" && <Plugins />}
+          {tab === "api" && <ApiConnect />}
+          {tab === "about" && <About version={engineVersion} />}
 
           {tab === "advanced" && (
             <div className="settings-section">
@@ -314,6 +321,275 @@ export function Settings({
           )}
         </div>
       </div>
+    </div>
+  )
+}
+
+type BridgeState = {
+  enabled: boolean
+  key: string
+  baseUrl: string
+  modelsUrl: string
+  chatUrl: string
+  messagesUrl?: string
+  healthUrl?: string
+}
+
+function normalizeBridge(res: Partial<BridgeState>): BridgeState {
+  return {
+    enabled: res.enabled === true,
+    key: res.key ?? "",
+    baseUrl: res.baseUrl ?? "",
+    modelsUrl: res.modelsUrl ?? "",
+    chatUrl: res.chatUrl ?? "",
+    messagesUrl: res.messagesUrl ?? "",
+    healthUrl: res.healthUrl ?? "",
+  }
+}
+
+// Full connection guide: both protocols, the live test button, and ready
+// snippets for the common harnesses (ZCode, Claude Code, Cursor/Cline,
+// Open WebUI, cURL).
+function ApiConnect() {
+  const { t } = useI18n()
+  const [state, setState] = useState<BridgeState | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState<string | null>(null)
+  const [copied, setCopied] = useState("")
+  const [testResult, setTestResult] = useState<string | null>(null)
+  const [testing, setTesting] = useState(false)
+  const [model, setModel] = useState("")
+  const [models, setModels] = useState<{ id: string; name: string }[]>([])
+
+  useEffect(() => {
+    let alive = true
+    appGet<Partial<BridgeState>>("/app/api-bridge")
+      .then((res) => { if (alive) setState(normalizeBridge(res)) })
+      .catch((e: any) => { if (alive) setErr(String(e?.message ?? e)) })
+    return () => { alive = false }
+  }, [])
+
+  useEffect(() => {
+    if (!state?.modelsUrl) return
+    let alive = true
+    void fetch(state.modelsUrl, { headers: { authorization: `Bearer ${state.key}` } })
+      .then((r) => r.json())
+      .then((j) => {
+        if (!alive) return
+        const list = Array.isArray(j?.data)
+          ? j.data.map((m: any) => ({ id: String(m.id), name: String(m.name || m.id) }))
+          : []
+        setModels(list)
+        setModel((prev) => prev || list[0]?.id || "")
+      })
+      .catch(() => {})
+    return () => { alive = false }
+  }, [state?.modelsUrl, state?.key])
+
+  const save = async (patch: { enabled?: boolean; rotate?: boolean }) => {
+    setBusy(true)
+    setErr(null)
+    try {
+      setState(normalizeBridge(await appPost<Partial<BridgeState>>("/app/api-bridge", patch)))
+    } catch (e: any) {
+      setErr(String(e?.message ?? e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const copy = async (field: string, value: string) => {
+    try {
+      await navigator.clipboard?.writeText(value)
+      setCopied(field)
+      window.setTimeout(() => setCopied(""), 1400)
+    } catch {
+      setErr(t("Copy failed"))
+    }
+  }
+
+  const runTest = async () => {
+    if (!state) return
+    setTesting(true)
+    setErr(null)
+    setTestResult(null)
+    try {
+      const res = await fetch(state.chatUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${state.key}` },
+        body: JSON.stringify({
+          model: model || undefined,
+          messages: [{ role: "user", content: "Reply with exactly: ok" }],
+          stream: false,
+        }),
+      })
+      const data = await res.json().catch(() => null)
+      if (!res.ok) {
+        setTestResult(`HTTP ${res.status}: ${data?.error?.message ?? JSON.stringify(data).slice(0, 200)}`)
+      } else {
+        const text = data?.choices?.[0]?.message?.content ?? data?.choices?.[0]?.message?.reasoning_content ?? ""
+        setTestResult(`HTTP ${res.status} · ${data?.model ?? model} · "${String(text).slice(0, 80)}"`)
+      }
+    } catch (e: any) {
+      setTestResult(`error: ${e?.message ?? e}`)
+    } finally {
+      setTesting(false)
+    }
+  }
+
+  if (!state) {
+    return (
+      <div className="settings-section">
+        <p className="settings-note">{t("Loading…")}</p>
+      </div>
+    )
+  }
+
+  const origin = state.baseUrl.replace(/\/v1$/, "")
+  // OpenAI SDKs append /chat/completions to the base URL, so it ends in /v1.
+  // Anthropic SDKs append /v1/messages themselves (the default base URL is
+  // https://api.anthropic.com with no path), so the Anthropic base is the
+  // origin without /v1.
+  const openaiBase = state.baseUrl
+  const anthropicBase = origin
+  const key = state.key
+  const modelId = model || "opencode/deepseek-v4.1-flash-free"
+
+  const Snippet = ({ id, code, title }: { id: string; code: string; title: string }) => (
+    <div className="api-snippet">
+      <div className="api-snippet-head">
+        <span>{title}</span>
+        <button type="button" onClick={() => void copy(id, code)}>
+          {copied === id ? t("Copied") : t("Copy")}
+        </button>
+      </div>
+      <pre dir="ltr">{code}</pre>
+    </div>
+  )
+
+  return (
+    <div className="settings-section api-connect">
+      <div className="api-bridge">
+        <div className="api-bridge-head">
+          <span>{t("API bridge (OpenAI and Anthropic compatible)")}</span>
+          <button
+            type="button"
+            className={`api-bridge-switch${state.enabled ? " on" : ""}`}
+            disabled={busy}
+            aria-pressed={state.enabled}
+            onClick={() => void save({ enabled: !state.enabled })}
+          >
+            {state.enabled ? t("On") : t("Off")}
+          </button>
+        </div>
+        {err && <div className="settings-error">{err}</div>}
+        <div className="frow">
+          <span>{t("Base URL (OpenAI)")}</span>
+          <div className="api-bridge-field">
+            <input dir="ltr" readOnly value={openaiBase} onFocus={(e) => e.currentTarget.select()} />
+            <button type="button" onClick={() => void copy("base", openaiBase)}>
+              {copied === "base" ? t("Copied") : t("Copy")}
+            </button>
+          </div>
+        </div>
+        <div className="frow">
+          <span>{t("Base URL (Anthropic)")}</span>
+          <div className="api-bridge-field">
+            <input dir="ltr" readOnly value={anthropicBase} onFocus={(e) => e.currentTarget.select()} />
+            <button type="button" onClick={() => void copy("anthropic", anthropicBase)}>
+              {copied === "anthropic" ? t("Copied") : t("Copy")}
+            </button>
+          </div>
+        </div>
+        <div className="frow">
+          <span>{t("API key")}</span>
+          <div className="api-bridge-field">
+            <input dir="ltr" readOnly value={key} onFocus={(e) => e.currentTarget.select()} />
+            <button type="button" onClick={() => void copy("key", key)}>
+              {copied === "key" ? t("Copied") : t("Copy")}
+            </button>
+            <button type="button" onClick={() => void save({ rotate: true })} disabled={busy}>
+              {t("New key")}
+            </button>
+          </div>
+        </div>
+        <div className="frow">
+          <span>{t("Test model")}</span>
+          <div className="api-bridge-field">
+            <select value={model} onChange={(e) => setModel(e.target.value)} dir="ltr">
+              {models.length === 0 && <option value={modelId}>{modelId}</option>}
+              {models.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.name}
+                  {m.name !== m.id ? ` — ${m.id}` : ""}
+                </option>
+              ))}
+            </select>
+            <button type="button" onClick={() => void runTest()} disabled={testing || !state.enabled}>
+              {testing ? t("Testing…") : t("Test connection")}
+            </button>
+          </div>
+        </div>
+        {testResult && <div className="api-test-result" dir="ltr">{testResult}</div>}
+        <p className="settings-note">
+          {t("Point another harness at these URLs and key. Endpoints: /v1/chat/completions, /v1/messages, /v1/models, /health.")}
+        </p>
+      </div>
+
+      <Snippet
+        id="zcode"
+        title="ZCode (OpenAI compatible)"
+        code={[
+          `Base URL: ${openaiBase}`,
+          `API key:  ${key}`,
+          `Model:    ${modelId}`,
+        ].join("\n")}
+      />
+      <Snippet
+        id="claude"
+        title="Claude Code (Anthropic Messages)"
+        code={[
+          `export ANTHROPIC_BASE_URL=${anthropicBase}`,
+          `export ANTHROPIC_AUTH_TOKEN=${key}`,
+          `export ANTHROPIC_MODEL=${modelId}`,
+          `claude`,
+        ].join("\n")}
+      />
+      <Snippet
+        id="cursor"
+        title="Cursor / Cline / Roo Code (OpenAI compatible)"
+        code={[
+          `Base URL: ${openaiBase}`,
+          `API key:  ${key}`,
+          `Model:    ${modelId}`,
+          `(OpenAI compatible provider with custom base URL)`,
+        ].join("\n")}
+      />
+      <Snippet
+        id="openwebui"
+        title="Open WebUI"
+        code={[
+          `Settings -> Connections -> OpenAI API`,
+          `URL: ${openaiBase}`,
+          `Key: ${key}`,
+        ].join("\n")}
+      />
+      <Snippet
+        id="curl"
+        title="curl"
+        code={[
+          `curl ${state.chatUrl} \\`,
+          `  -H "Authorization: Bearer ${key}" \\`,
+          `  -H "Content-Type: application/json" \\`,
+          `  -d '{"model":"${modelId}","messages":[{"role":"user","content":"hello"}]}'`,
+          ``,
+          `curl ${state.messagesUrl || origin + "/v1/messages"} \\`,
+          `  -H "x-api-key: ${key}" \\`,
+          `  -H "anthropic-version: 2023-06-01" \\`,
+          `  -H "Content-Type: application/json" \\`,
+          `  -d '{"model":"${modelId}","max_tokens":64,"messages":[{"role":"user","content":"hello"}]}'`,
+        ].join("\n")}
+      />
     </div>
   )
 }

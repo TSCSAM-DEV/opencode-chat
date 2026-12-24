@@ -3,7 +3,6 @@ import { createRoot } from "react-dom/client"
 import App from "./App"
 import { applyDocumentLang, I18nProvider, readLang, translate } from "./lib/i18n"
 import "./styles/styles.css"
-import "./styles/tunnel.css"
 
 const initialLang = readLang()
 applyDocumentLang(initialLang)

@@ -7,10 +7,6 @@
       "url": "https://opencode.ai/inference/v1/models",
       "label": "کاتالوگ رسمی OpenCode Console"
     },
-    "agentrouter": {
-      "url": "https://models.dev/api.json",
-      "label": "models.dev"
-    },
     "zai": {
       "url": "https://docs.z.ai/guides/llm",
       "label": "مستندات Z.ai"
@@ -88,8 +84,7 @@
     "openai": "models.dev — 3 مدل",
     "google": "models.dev — 3 مدل",
     "xai": "models.dev — 1 مدل",
-    "mistral": "models.dev — 1 مدل",
-    "agentrouter": "models.dev — 5 مدل"
+    "mistral": "models.dev — 1 مدل"
   },
   "providers": {
     "opencode": {
@@ -717,30 +712,6 @@
         "mistral-large-4": {
           "context": 1048576,
           "output": 262144
-        }
-      }
-    },
-    "agentrouter": {
-      "models": {
-        "gpt-5.6-sol": {
-          "context": 1050000,
-          "output": 128000
-        },
-        "glm-5.3": {
-          "context": 1000000,
-          "output": 131072
-        },
-        "claude-opus-5": {
-          "context": 1000000,
-          "output": 128000
-        },
-        "deepseek-v4-flash": {
-          "context": 1000000,
-          "output": 384000
-        },
-        "claude-opus-4-8": {
-          "context": 1000000,
-          "output": 128000
         }
       }
     }

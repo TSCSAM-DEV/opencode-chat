@@ -2,12 +2,16 @@
   "name": "opencode-chat",
   "private": true,
   "type": "module",
-  "version": "1.15.0",
+  "version": "1.15.25",
   "scripts": {
     "dev": "node server/server.mjs --dir=..",
     "build": "vite build",
     "start": "node server/server.mjs --prod --dir=..",
     "smoke": "node tests/smoke.mjs",
+    "test:sse": "node tests/sse-format.test.mjs",
+    "test:bridge": "node tests/bridge.test.mjs",
+    "test:harness": "node tests/harness.test.mjs",
+    "test:relays": "node tests/relay-batch.test.mjs && node tests/relay-test.test.mjs && node tests/relay-deploy-region.test.mjs && node tests/relay-test-rotation.test.mjs",
     "e2e": "node tests/e2e.mjs",
     "release:pack": "node tools/package-release.mjs"
   },
@@ -29,7 +33,6 @@
     "react-markdown": "^10.1.0",
     "remark-gfm": "^4.0.1",
     "turndown": "^7.2.5",
-    "undici": "^7.30.2",
     "yaml": "^2.9.1",
     "zod": "^4.6.7"
   },

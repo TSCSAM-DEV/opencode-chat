@@ -5,24 +5,9 @@ import os from "node:os"
 import { fileURLToPath } from "node:url"
 import zlib from "node:zlib"
 import { modify, applyEdits, parse as parseJsonc } from "jsonc-parser"
-import {
-  psiphonCanRenew,
-  psiphonCandidates,
-  psiphonEntryById,
-  psiphonFetch,
-  psiphonMarkSpent,
-  psiphonRenew,
-  psiphonReportFailure,
-  psiphonReportOk,
-  psiphonRunningCount,
-  psiphonStatus,
-  psiphonTestRegion,
-} from "./psiphon-manager.mjs"
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
-// Relay errors can reach the UI, so they follow the language sent by the
-// client (English by default). Terminal logs stay English.
 function langOf(input) {
   const value = typeof input === "string" ? input : input?.lang
   return value === "fa" ? "fa" : "en"
@@ -32,23 +17,21 @@ function tr(input, en, fa) {
   return langOf(input) === "fa" ? fa : en
 }
 
-// Load bundled relay sources from relays/ folder
 const VERCEL_SOURCE = fs.readFileSync(path.join(__dirname, "relays", "vercel-bun", "api", "relay.js"), "utf8")
 const NETLIFY_SOURCE = fs.readFileSync(path.join(__dirname, "relays", "netlify-relay.js"), "utf8")
-const CLOUDFLARE_SOURCE = fs.readFileSync(path.join(__dirname, "relays", "cloudflare-worker.js"), "utf8")
+const SERVICE_SOURCE = fs.readFileSync(path.join(__dirname, "relays", "node-service-relay.js"), "utf8")
+const SERVICE_PACKAGE = fs.readFileSync(path.join(__dirname, "relays", "package.json"), "utf8")
+const SERVICE_DOCKERFILE = fs.readFileSync(path.join(__dirname, "relays", "Dockerfile"), "utf8")
 
-export const PLATFORMS = ["vercel", "netlify", "cloudflare"]
+export const PLATFORMS = ["vercel", "netlify", "railway"]
 
-// Known default upstream baseURLs for OpenCode providers
+export const SERVICE_PLATFORMS = new Set(["railway"])
+
 export const DEFAULT_PROVIDER_URLS = {
   opencode: "https://opencode.ai/inference/openai/v1",
-  agentrouter: "https://agentrouter.org/v1",
 }
 
-// Persistent relay configuration file path
 function relayStorePath() {
-  // Test/portable override: lets a second panel instance use its own relay
-  // state without touching the installed user's relays.json.
   if (process.env.OPENCODE_CHAT_RELAY_STORE) {
     const override = path.resolve(process.env.OPENCODE_CHAT_RELAY_STORE)
     fs.mkdirSync(path.dirname(override), { recursive: true })
@@ -62,8 +45,10 @@ function relayStorePath() {
   return path.join(base, "relays.json")
 }
 
-// Relay routing is opt-in: the master switch starts off, and it only takes
-// effect after the user enables it *and* at least one relay exists.
+// Relay platforms that no longer exist in the panel. Their entries are
+// dropped when the store is loaded, the same way the Cloudflare ones are.
+const REMOVED_PLATFORMS = new Set(["vercel-rewrite", "vercel-rewrite-test"])
+
 const SETTINGS_REVISION = 2
 const DEFAULT_SETTINGS = {
   settingsRevision: SETTINGS_REVISION,
@@ -80,7 +65,7 @@ const DEFAULT_SETTINGS = {
   savedTokens: {
     vercel: "",
     netlify: "",
-    cloudflare: "",
+    railway: "",
   },
   savedAccount: "",
   relays: [],
@@ -88,9 +73,11 @@ const DEFAULT_SETTINGS = {
 
 let state = loadState()
 
-// One-time migration for installations created before relays became opt-in.
-// The previous default was `enabled: true`, so treat missing revision as an
-// implicit default and turn the master switch off once.
+let staleCodeHint = false
+export function setStaleCodeHint(value) {
+  staleCodeHint = Boolean(value)
+}
+
 if (Number(state.settingsRevision ?? 0) < SETTINGS_REVISION) {
   state.enabled = false
   state.settingsRevision = SETTINGS_REVISION
@@ -108,10 +95,12 @@ function loadState() {
       originalUrls: { ...DEFAULT_SETTINGS.originalUrls, ...(parsed.originalUrls || {}) },
       savedTokens: { ...DEFAULT_SETTINGS.savedTokens, ...(parsed.savedTokens || {}) },
       savedAccount: typeof parsed.savedAccount === "string" ? parsed.savedAccount : "",
-      relays: Array.isArray(parsed.relays) ? parsed.relays : [],
-      // Files written before this revision had `enabled: true` only because it
-      // used to be the default. Keep the old value out of the migration check
-      // so the one-time migration below can turn it off.
+      // The Cloudflare and Vercel-rewrite platforms were removed, so entries
+      // from those builds are dropped from the list on load instead of showing
+      // up as broken routes that can no longer be tested or deleted.
+      relays: Array.isArray(parsed.relays)
+        ? parsed.relays.filter((r) => r && r.platform !== "cloudflare" && !REMOVED_PLATFORMS.has(r.platform))
+        : [],
       settingsRevision: Number.isFinite(Number(parsed.settingsRevision))
         ? Number(parsed.settingsRevision)
         : 0,
@@ -128,7 +117,6 @@ export function saveState() {
   fs.renameSync(tmp, file)
 }
 
-// Runtime memory maps for serverless instance rotation and egress IP tracking
 const spentEgress = new Map() // relayId -> Map<ip, untilTimestamp>
 const liveEgress = new Map() // relayId -> current egress IP
 const liveInstance = new Map() // relayId -> current container instance ID
@@ -183,7 +171,6 @@ function recordStat(relay, kind) {
   const bucket = relay.stats.daily[dk] || { ok: 0, refused: 0, limited: 0, redirected: 0, failed: 0 }
   bucket[kind] = (bucket[kind] || 0) + 1
   relay.stats.daily[dk] = bucket
-  // Prune buckets older than 35 days
   const keys = Object.keys(relay.stats.daily).sort()
   while (keys.length > 35) {
     const old = keys.shift()
@@ -285,28 +272,18 @@ function isCoolingDown(r) {
   return (r.cooldownUntil || 0) > now() || (r.exhaustedUntil || 0) > now()
 }
 
-function canCarryTarget(r, targetHost) {
-  const h = String(targetHost || "").toLowerCase()
-  // OpenCode Free inspects TLS ClientHello cipher order; Cloudflare Workers cannot customize cipher order
-  if ((h === "opencode.ai" || h.endsWith(".opencode.ai")) && r.platform === "cloudflare") {
-    return false
-  }
-  return true
+function canRotateRelay(relay) {
+  return bunRelays.has(relay.id) || relay.platform === "vercel" || SERVICE_PLATFORMS.has(relay.platform)
 }
 
-// The master switch alone is not enough: routing is active only when the user
-// has enabled it and at least one cloud relay or local tunnel region is running.
 function hasRelayCapacity() {
-  return state.relays.some((r) => r.enabled !== false) || psiphonRunningCount() > 0
+  return state.relays.some((r) => r.enabled !== false)
 }
 
 function isRelayRoutingActive() {
   return state.enabled && hasRelayCapacity()
 }
 
-// Direct is a first-class route in the same pool as cloud relays and tunnel
-// regions: it can be the selected primary, join automatic rotation, or act as
-// the last failover route. It is never saved in relays.json.
 const DIRECT_ROUTE = Object.freeze({
   id: "direct",
   name: "Direct connection",
@@ -326,17 +303,9 @@ const DIRECT_ROUTE = Object.freeze({
   exhaustedUntil: 0,
 })
 
-// Select ordered candidate routes for a request to targetHost. Local tunnel
-// regions are virtual relays: they are not saved in relays.json, but they take
-// part in the same rotation and failover policy as cloud relays. The direct
-// connection is appended when the user allows it, so it can be selected as the
-// primary route or receive traffic during automatic rotation.
 let roundRobinIndex = 0
-function candidateRoutes(targetHost) {
-  const enabled = [
-    ...state.relays.filter((r) => r.enabled !== false && canCarryTarget(r, targetHost)),
-    ...psiphonCandidates(targetHost),
-  ]
+function candidateRoutes() {
+  const enabled = [...state.relays.filter((r) => r.enabled !== false)]
   if (state.allowDirect) enabled.push(DIRECT_ROUTE)
   const healthy = enabled.filter((r) => r.platform === "direct" || !isCoolingDown(r))
   const pool = healthy.length > 0 ? healthy : enabled
@@ -353,11 +322,12 @@ function candidateRoutes(targetHost) {
   return [active, ...pool.filter((r) => r.id !== active.id)]
 }
 
-async function relayControl(relay, control) {
+async function relayControl(relay, control, extraHeaders = {}) {
   const r = await fetch(relay.url, {
     headers: {
       "x-relay-key": relay.token || "",
       "x-relay-control": control,
+      ...extraHeaders,
     },
     signal: AbortSignal.timeout(10000),
   })
@@ -368,64 +338,68 @@ async function relayControl(relay, control) {
   return await r.json()
 }
 
-// Reconnect one local tunnel region so the next request usually leaves from a
-// new exit address. The manager enforces the hourly renewal cap; this wrapper
-// only verifies that the address really changed before the caller retries.
-function rotatePsiphonRegion(relay) {
-  const running = rotating.get(relay.id)
-  if (running) return running
-  const job = (async () => {
-    const before = relay.lastEgress || psiphonEntryById(relay.id)?.lastEgress || ""
-    if (!psiphonCanRenew(relay.region)) return false
-    try {
-      const renewed = await psiphonRenew(relay.region, "en", true, relay.scope || "other")
-      if (!renewed) return false
-      const entry = psiphonEntryById(relay.id)
-      if (!entry) return false
-      relay.lastEgress = entry.lastEgress || relay.lastEgress
-      relay.lastInstance = entry.lastInstance || relay.lastInstance
-      relay.latency = entry.latency ?? relay.latency
-      const changed = !!entry.lastEgress && (!before || entry.lastEgress !== before)
-      if (changed && entry.status !== "exhausted") {
-        logRelayEvent("info", `Local tunnel ${relay.region} reconnected with a new exit`, {
-          relayId: relay.id,
-          oldIp: before,
-          newIp: entry.lastEgress,
-        })
-        return true
-      }
-      return false
-    } catch {
-      return false
+async function restartContainerService(relay) {
+  const token = state.savedTokens?.[relay.platform] || ""
+  if (token.length < 8 || !relay.serviceId) return false
+  const auth = bearerJson(token)
+  const secrets = [token, relay.token]
+  try {
+    if (relay.platform === "railway") {
+      const data = await platformApi(
+        "Railway",
+        "https://backboard.railway.com/graphql/v2",
+        {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({
+            query: `mutation($serviceId: String!, $environmentId: String!) { serviceInstanceRedeploy(serviceId: $serviceId, environmentId: $environmentId) }`,
+            variables: { serviceId: relay.serviceId, environmentId: relay.environmentId || "" },
+          }),
+        },
+        secrets,
+        [],
+        "en",
+      )
+      if (Array.isArray(data?.errors) && data.errors.length) return false
+      return true
     }
-  })().finally(() => rotating.delete(relay.id))
-  rotating.set(relay.id, job)
-  return job
+  } catch {
+    return false
+  }
+  return false
 }
 
-// Recycle a Vercel serverless container so the next request spawns a fresh container with a new egress IP
-export function rotateRelayInstance(relay) {
-  if (relay.platform === "psiphon") return rotatePsiphonRegion(relay)
+// Moves a relay to a fresh instance. `record` false: the caller is still
+// deciding what to show for this relay (a test in progress) and writes the
+// address itself when it is done, instead of the row changing mid-test.
+export function rotateRelayInstance(relay, { record = true } = {}) {
   const running = rotating.get(relay.id)
   if (running) return running
   const job = (async () => {
     let before
     try {
       before = await relayControl(relay, "ping")
-      await relayControl(relay, "recycle")
+      if (SERVICE_PLATFORMS.has(relay.platform)) {
+        const restarted = await restartContainerService(relay)
+        if (!restarted) await relayControl(relay, "recycle", { "x-relay-exit": "1" }).catch(() => {})
+      } else {
+        await relayControl(relay, "recycle")
+      }
     } catch {
       return false
     }
-    for (let i = 0; i < 10; i++) {
-      await sleep(i ? 800 : 1200)
+    const attempts = SERVICE_PLATFORMS.has(relay.platform) ? 24 : 10
+    const firstDelay = SERVICE_PLATFORMS.has(relay.platform) ? 3000 : 1200
+    for (let i = 0; i < attempts; i++) {
+      await sleep(i ? 1000 : firstDelay)
       try {
         const p = await relayControl(relay, "ping")
         if (p.instance && p.instance !== before.instance && !spentList(relay.id).includes(p.egress)) {
-          if (p.egress) {
+          if (record && p.egress) {
             liveEgress.set(relay.id, p.egress)
             relay.lastEgress = p.egress
           }
-          if (p.instance) {
+          if (record && p.instance) {
             liveInstance.set(relay.id, p.instance)
             relay.lastInstance = p.instance
           }
@@ -437,44 +411,12 @@ export function rotateRelayInstance(relay) {
           return true
         }
       } catch {
-        // Old instance may still be draining
       }
     }
     return false
   })().finally(() => rotating.delete(relay.id))
   rotating.set(relay.id, job)
   return job
-}
-
-// Unlike a cloud relay, a local tunnel receives the real upstream URL and
-// makes the request itself through the region's SOCKS5 listener. Hop-by-hop
-// and body framing headers are managed by undici.
-function buildTunnelRequest(method, incomingHeaders, bodyBuffer) {
-  const headers = new Headers()
-  for (const [k, v] of Object.entries(incomingHeaders || {})) {
-    if (v === undefined || v === null) continue
-    const lower = k.toLowerCase()
-    if (
-      lower === "host" ||
-      lower === "connection" ||
-      lower === "content-length" ||
-      lower === "transfer-encoding" ||
-      lower === "accept-encoding"
-    ) {
-      continue
-    }
-    if (Array.isArray(v)) headers.set(k, v.join(", "))
-    else headers.set(k, String(v))
-  }
-  return {
-    method,
-    headers,
-    body:
-      ["GET", "HEAD"].includes(String(method).toUpperCase()) || !bodyBuffer?.length
-        ? undefined
-        : bodyBuffer,
-    redirect: "manual",
-  }
 }
 
 function buildDirectRequest(targetUrl, method, incomingHeaders, bodyBuffer) {
@@ -500,7 +442,7 @@ function buildDirectRequest(targetUrl, method, incomingHeaders, bodyBuffer) {
   }
 }
 
-function buildRelayRequest(targetUrl, method, incomingHeaders, bodyBuffer, relay) {
+function buildRelayRequest(targetUrl, method, incomingHeaders, bodyBuffer, relay, { avoidSpent = false } = {}) {
   const target = new URL(targetUrl)
   const headers = new Headers()
   for (const [k, v] of Object.entries(incomingHeaders || {})) {
@@ -513,8 +455,8 @@ function buildRelayRequest(targetUrl, method, incomingHeaders, bodyBuffer, relay
   headers.set("x-relay-target", target.origin)
   headers.set("x-relay-path", target.pathname + target.search)
   if (relay.token) headers.set("x-relay-key", relay.token)
-  const avoid = spentList(relay.id)
-  if (avoid.length > 0 && (bunRelays.has(relay.id) || relay.platform === "vercel")) {
+  const avoid = avoidSpent ? [] : spentList(relay.id)
+  if (avoid.length > 0 && canRotateRelay(relay)) {
     headers.set("x-relay-avoid", avoid.join(","))
   }
   return {
@@ -528,23 +470,21 @@ function buildRelayRequest(targetUrl, method, incomingHeaders, bodyBuffer, relay
   }
 }
 
-// Forward an upstream request through the relay pool with automatic 429 container recycling & failover
-export async function forwardViaRelays(targetUrl, method, incomingHeaders, bodyBuffer, lang = "en") {
+export async function forwardViaRelays(targetUrl, method, incomingHeaders, bodyBuffer, lang = "en", signal = undefined) {
   const target = new URL(targetUrl)
-  const candidates = candidateRoutes(target.hostname)
+  const candidates = candidateRoutes()
   const active = isRelayRoutingActive()
+  // When the caller aborts (client disconnect or Stop), the upstream fetch
+  // must stop too instead of hanging until its own timeout.
+  const withSignal = (spec) => (signal ? { ...spec, init: { ...spec.init, signal } } : spec)
 
   if (!active || candidates.length === 0) {
-    // When relay routing is intentionally disabled (or no route has been
-    // configured), the direct connection is the normal path. But if the
-    // feature is active while no route can carry this target, honour
-    // "allowDirect" instead of silently bypassing it.
     if (active && candidates.length === 0 && !state.allowDirect) {
       const reason = tr(lang, "No active relay can carry this destination and direct connections are disabled", "هیچ رلهٔ فعالی برای این مقصد وجود ندارد و اتصال مستقیم غیرفعال است")
       recordRouteOutcome({ mode: "blocked", status: 0, blocked: true, blockedReason: reason })
       throw new Error(reason)
     }
-    const directSpec = buildDirectRequest(targetUrl, method, incomingHeaders, bodyBuffer)
+    const directSpec = withSignal(buildDirectRequest(targetUrl, method, incomingHeaders, bodyBuffer))
     const directRes = await fetch(directSpec.url, directSpec.init)
     recordRouteOutcome({
       mode: "direct",
@@ -574,39 +514,32 @@ export async function forwardViaRelays(targetUrl, method, incomingHeaders, bodyB
     const hasMoreCandidates = cIdx < candidates.length - 1
     const startMs = now()
     for (let spin = 0; spin <= maxSpins; spin++) {
-      const isTunnel = relay.platform === "psiphon"
       const isDirect = relay.platform === "direct"
-      const reqSpec = isTunnel
-        ? null
-        : isDirect
+      const reqSpec = withSignal(
+        isDirect
           ? buildDirectRequest(targetUrl, method, incomingHeaders, bodyBuffer)
-          : buildRelayRequest(targetUrl, method, incomingHeaders, bodyBuffer, relay)
+          : buildRelayRequest(targetUrl, method, incomingHeaders, bodyBuffer, relay),
+      )
       let response
       try {
-        response = isTunnel
-          ? await psiphonFetch(
-              relay.region,
-              targetUrl,
-              buildTunnelRequest(method, incomingHeaders, bodyBuffer),
-            )
-          : await fetch(reqSpec.url, reqSpec.init)
+        response = await fetch(reqSpec.url, reqSpec.init)
       } catch (err) {
         lastError = err
+        // The caller dropped the request (Stop button, closed tab, a client
+        // timeout): we cancelled the upstream call ourselves. That says
+        // nothing about the relay, so it must not be recorded against it as
+        // "unreachable" — a whole pool used to turn red after one abandoned
+        // long request.
+        if (signal?.aborted) {
+          throw err
+        }
         if (isDirect) {
           logRelayEvent("warn", "Direct connection failed", {
             error: String(err?.message || err).slice(0, 160),
           })
           break
         }
-        if (isTunnel) {
-          psiphonReportFailure(relay.region)
-          // A broken region should be replaced in the background; the current
-          // request moves on to the next ready region instead of waiting for
-          // the reconnect (which can take up to a minute).
-          psiphonMarkSpent(relay.region, "", now() + 60_000, target.hostname)
-          if (psiphonCanRenew(relay.region)) void rotateRelayInstance(relay)
-        }
-        const canRotate = !isTunnel && (bunRelays.has(relay.id) || relay.platform === "vercel")
+        const canRotate = canRotateRelay(relay)
         if (canRotate && spin < maxSpins && (await rotateRelayInstance(relay))) {
           continue
         }
@@ -641,9 +574,6 @@ export async function forwardViaRelays(targetUrl, method, incomingHeaders, bodyB
                 ? tr(lang, "Access blocked (403) on the direct connection", "دسترسی مسدود شده (۴۰۳) روی اتصال مستقیم")
                 : "",
         })
-        // A rate-limited or broken direct route still lets the request fail
-        // over to the next candidate. Other responses (including 403) come
-        // from the destination and are returned unchanged.
         if ((status === 429 || status >= 500) && hasMoreCandidates) {
           if (lastResponse) await lastResponse.body?.cancel().catch(() => {})
           lastResponse = response
@@ -671,7 +601,6 @@ export async function forwardViaRelays(targetUrl, method, incomingHeaders, bodyB
       }
       if (isBun) bunRelays.add(relay.id)
 
-      // Relay reported that its current warm container IP is in x-relay-avoid (HTTP 409 + x-relay-rotate: 1)
       if (response.headers.get("x-relay-rotate") === "1") {
         await response.body?.cancel().catch(() => {})
         if (spin < maxSpins && (await rotateRelayInstance(relay))) {
@@ -680,15 +609,13 @@ export async function forwardViaRelays(targetUrl, method, incomingHeaders, bodyB
         break
       }
 
-      // Platform 502/503/504 without runtime header -> try rotating container
-      if (!isBun && [500, 502, 503, 504].includes(response.status) && spin < maxSpins && (bunRelays.has(relay.id) || relay.platform === "vercel")) {
+      if (!isBun && [500, 502, 503, 504].includes(response.status) && spin < maxSpins && canRotateRelay(relay)) {
         if (await rotateRelayInstance(relay)) {
           await response.body?.cancel().catch(() => {})
           continue
         }
       }
 
-      // Handle HTTP 429 Rate Limit from upstream
       if (response.status === 429) {
         let errText = ""
         try {
@@ -697,33 +624,13 @@ export async function forwardViaRelays(targetUrl, method, incomingHeaders, bodyB
         const ex = detectExhaustionFromBody(429, response.headers.get("retry-after"), errText)
         if (ex) {
           markSpent(relay.id, egress, ex.until)
-          if (isTunnel) {
-            psiphonMarkSpent(relay.region, egress, ex.until, target.hostname)
-          }
         }
         logRelayEvent("warn", `Rate limit (429) on relay "${relay.name}"${egress ? ` (IP: ${egress})` : ""}`, {
           relayId: relay.id,
           egress,
         })
 
-        // A cloud container or a local tunnel region can be replaced with one
-        // that usually egresses from a different address. Cloud rotation waits
-        // for the new container because the same relay is retried; a tunnel
-        // reconnects in the background while this request tries another region,
-        // so one 429 cannot burn a whole hour of renewals or block for minutes.
-        if (isTunnel) {
-          relay.exhaustedUntil = ex ? ex.until : now() + 10 * 60 * 1000
-          relay.status = "exhausted"
-          recordStat(relay, ex?.refused ? "refused" : "limited")
-          if (hasMoreCandidates) recordStat(relay, "redirected")
-          saveState()
-          if (psiphonCanRenew(relay.region)) void rotateRelayInstance(relay)
-          if (lastResponse) await lastResponse.body?.cancel().catch(() => {})
-          lastResponse = response
-          break
-        }
-
-        const canRotate = isBun || bunRelays.has(relay.id) || relay.platform === "vercel"
+        const canRotate = isBun || canRotateRelay(relay)
         if (canRotate && spin < maxSpins) {
           if (await rotateRelayInstance(relay)) {
             await response.body?.cancel().catch(() => {})
@@ -731,7 +638,6 @@ export async function forwardViaRelays(targetUrl, method, incomingHeaders, bodyB
           }
         }
 
-        // All rotations on this relay exhausted; mark relay on cooldown and try next backup relay
         relay.exhaustedUntil = ex ? ex.until : now() + 10 * 60 * 1000
         relay.status = "exhausted"
         recordStat(relay, ex?.refused ? "refused" : "limited")
@@ -742,9 +648,7 @@ export async function forwardViaRelays(targetUrl, method, incomingHeaders, bodyB
         break
       }
 
-      // Check if a cloud relay rejected its own access token. A tunnel passes
-      // upstream 401 responses straight through.
-      if (!isTunnel && response.status === 401) {
+      if (response.status === 401) {
         const txt = await response.clone().text().catch(() => "")
         if (/Unauthorized relay request/i.test(txt)) {
           relay.status = "auth_error"
@@ -766,10 +670,6 @@ export async function forwardViaRelays(targetUrl, method, incomingHeaders, bodyB
         recordStat(relay, "ok")
       }
 
-      // Success / normal upstream response
-      if (isTunnel && response.status < 400) {
-        psiphonReportOk(relay.region, target.hostname)
-      }
       relay.latency = now() - startMs
       relay.status = "healthy"
       relay.lastError = ""
@@ -777,10 +677,6 @@ export async function forwardViaRelays(targetUrl, method, incomingHeaders, bodyB
       relay.cooldownUntil = 0
       relay.exhaustedUntil = 0
       if (state.activeId !== relay.id && !state.rotate) {
-        // Keep an explicitly selected primary while it is temporarily
-        // unavailable (for example a tunnel region that is reconnecting).
-        // Fallback routes still carry the request, but must not silently
-        // replace the user's choice.
         const preferred = candidates.find((r) => r.id === state.activeId)
         if (!state.activeId || preferred) state.activeId = relay.id
       }
@@ -824,7 +720,6 @@ export async function forwardViaRelays(targetUrl, method, incomingHeaders, bodyB
   throw lastError || new Error(tr(lang, "No active relay is available", "هیچ رلهٔ فعالی در دسترس نیست"))
 }
 
-// Pure Node.js store-only ZIP builder for Netlify Function deployment (uses zlib.crc32)
 function createZip(files) {
   const parts = []
   const central = []
@@ -880,6 +775,23 @@ function slug(value, fallback) {
   return s || `${fallback}-${crypto.randomBytes(2).toString("hex")}`
 }
 
+// A batch deploy sends the same prefix for every region, so each region needs
+// its own project name: the prefix, the region code, and a short random tail
+// keep repeated runs from landing in the same Vercel project. A single deploy
+// keeps the exact name the user typed, or gets a region-coded default.
+function deployProjectName(value, region, fallbackPrefix, batch) {
+  const raw = String(value || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40)
+  const tail = crypto.randomBytes(2).toString("hex")
+  if (!batch) return raw || `${fallbackPrefix}-${region}-${tail}`
+  let stem = raw || fallbackPrefix
+  if (region && stem.endsWith(`-${region}`)) stem = stem.slice(0, -(region.length + 1))
+  return `${stem}-${region}-${tail}`.slice(0, 60)
+}
+
 function cleanReason(data, text, secrets) {
   const found =
     data?.errors?.[0]?.message ||
@@ -930,25 +842,17 @@ const bearerJson = (token, extra = {}) => ({
   ...extra,
 })
 
-// Resolve platform API token from request input or saved store
 function resolvePlatformToken(platform, input) {
   const direct = String(input?.token || input?.apiToken || "").trim()
   if (direct.length >= 8) {
     if (input?.remember) {
       state.savedTokens = state.savedTokens || {}
       state.savedTokens[platform] = direct
-      if (platform === "cloudflare" && input?.accountId) {
-        state.savedAccount = String(input.accountId).trim().toLowerCase()
-      }
       saveState()
     }
     return direct
   }
   if (input?.useSaved && state.savedTokens?.[platform]) {
-    if (platform === "cloudflare" && input?.accountId && input?.remember) {
-      state.savedAccount = String(input.accountId).trim().toLowerCase()
-      saveState()
-    }
     return state.savedTokens[platform]
   }
   return ""
@@ -964,12 +868,36 @@ export function forgetSavedToken(platform, lang = "en") {
   return getPublicState()
 }
 
-// Vercel account plan limits (same as opencode-chat relay limits)
 const PLAN_LIMITS = {
   hobby: { regionsPerProject: 1, deploymentsPerDay: 100, projects: 200 },
   pro: { regionsPerProject: 5, deploymentsPerDay: 6000, projects: null },
   enterprise: { regionsPerProject: 99, deploymentsPerDay: 24000, projects: null },
 }
+
+const RAILWAY_POOL_TAG = "opencode-chat-relay-pool"
+
+function railwayProjectName() {
+  return `opencode-relay-${crypto.randomBytes(4).toString("hex")}`
+}
+
+function relayServiceName(base, region) {
+  const stem = String(base || "relay")
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 30) || "relay"
+  const tag = region ? `-${String(region).toLowerCase()}` : ""
+  const uniq = crypto.randomBytes(3).toString("hex")
+  return `${stem}${tag}-${uniq}`.slice(0, 60)
+}
+
+const RAILWAY_REGIONS = [
+  { id: "iad", label: "US East — Virginia" },
+  { id: "sfo", label: "US West — California" },
+  { id: "pdx", label: "US West — Oregon" },
+  { id: "ams", label: "Europe — Amsterdam" },
+  { id: "sin", label: "Asia — Singapore" },
+]
 
 export async function inspectVercelPlan(input) {
   const token = resolvePlatformToken("vercel", input)
@@ -983,7 +911,6 @@ export async function inspectVercelPlan(input) {
   const team = input?.teamId ? teams.find((t) => t.id === input.teamId || t.slug === input.teamId) : teams[0]
   let plan = String(team?.billing?.plan || "").toLowerCase()
   if (!plan) {
-    // Also check personal user account if no team billing plan was returned
     try {
       const userRes = await platformApi("Vercel", "https://api.vercel.com/v2/user", { headers }, secrets, [], input?.lang)
       plan = String(userRes?.user?.billing?.plan || "hobby").toLowerCase()
@@ -1003,9 +930,30 @@ export async function inspectVercelPlan(input) {
   }
 }
 
+// Vercel's own compute regions (vercel.com/docs/regions#region-list). Vercel
+// refuses a deployment that names any other code with "Invalid region
+// selector", and a code that merely looks like one ("tpe1") used to pass the
+// old shape check and fail only after the upload.
+const VERCEL_REGIONS = ["arn1", "bom1", "cdg1", "cle1", "cpt1", "dub1", "fra1", "gru1", "hkg1", "hnd1", "iad1", "icn1", "kix1", "lhr1", "pdx1", "sfo1", "sin1", "syd1", "yul1"]
+
+// No region means Vercel's usual default for this app (Frankfurt); a region
+// that is not one of Vercel's is refused here, before anything is uploaded.
+function vercelRegion(input) {
+  const raw = String(input.region ?? "").trim().toLowerCase()
+  if (!raw) return "fra1"
+  if (VERCEL_REGIONS.includes(raw)) return raw
+  throw new Error(
+    tr(
+      input,
+      `Vercel has no region "${raw}". Choose one of the listed regions.`,
+      `ورسل منطقه‌ای با کد «${raw}» ندارد. یکی از منطقه‌های فهرست را انتخاب کن.`,
+    ),
+  )
+}
+
 async function deployVercel(input, access) {
-  const region = /^[a-z]{3}\d$/.test(String(input.region || "")) ? String(input.region) : "fra1"
-  const name = slug(input.name, `opencode-relay-${region}`)
+  const region = vercelRegion(input)
+  const name = deployProjectName(input.name, region, "opencode-relay", Boolean(input.batch))
   const secrets = [input.token, access]
   const team = input.teamId ? `&teamId=${encodeURIComponent(input.teamId)}` : ""
   const node = input.runtime === "node"
@@ -1075,6 +1023,10 @@ async function deployVercel(input, access) {
     buffered: false,
     runtime: node ? "node-bun-ciphers" : "bun",
     region,
+    // The deployment name is the project name Vercel created, which is what a
+    // later delete has to target.
+    projectName: String(created?.name || name),
+    teamId: input.teamId ? String(input.teamId) : "",
   }
 }
 
@@ -1200,78 +1152,197 @@ async function deployNetlify(input, access) {
   }
 }
 
-async function deployCloudflare(input, access) {
-  const account = String(input.accountId || state.savedAccount || "").trim().toLowerCase()
-  if (!/^[a-f0-9]{32}$/.test(account)) {
-    throw new Error(
-      tr(
-        input,
-        "The Cloudflare account ID must be 32 hexadecimal characters.",
-        "شناسهٔ حساب Cloudflare باید ۳۲ کاراکتر هگزادسیمال باشد.",
-      ),
-    )
+const SERVICE_FILES = {
+  "node-service-relay.js": SERVICE_SOURCE,
+  "package.json": SERVICE_PACKAGE,
+  Dockerfile: SERVICE_DOCKERFILE,
+}
+
+function createTarGz(files = SERVICE_FILES) {
+  const parts = []
+  for (const [name, content] of Object.entries(files)) {
+    const data = Buffer.from(content)
+    const header = Buffer.alloc(512)
+    header.write(name, 0, 100, "utf8")
+    header.write("000644 ", 100, 8, "ascii") // mode
+    header.write("000000 ", 108, 8, "ascii") // uid
+    header.write("000000 ", 116, 8, "ascii") // gid
+    header.write(data.length.toString(8).padStart(11, "0") + " ", 124, 12, "ascii")
+    header.write(Math.floor(now() / 1000).toString(8).padStart(11, "0") + " ", 136, 12, "ascii")
+    header.write("        ", 148, 8, "ascii") // checksum placeholder
+    header.write("0", 156, 1, "ascii") // regular file
+    header.write("ustar\u000000", 257, 8, "ascii")
+    let sum = 0
+    for (const byte of header) sum += byte
+    header.write(sum.toString(8).padStart(6, "0") + "\u0000 ", 148, 8, "ascii")
+    parts.push(header, data)
+    const pad = (512 - (data.length % 512)) % 512
+    if (pad) parts.push(Buffer.alloc(pad))
   }
+  parts.push(Buffer.alloc(1024)) // two empty blocks end a tar
+  return zlib.gzipSync(Buffer.concat(parts))
+}
+
+async function deployRailway(input, access) {
   const secrets = [input.token, access]
-  const auth = { authorization: `Bearer ${input.token}` }
-  const base = `https://api.cloudflare.com/client/v4/accounts/${account}`
+  const gqlUrl = "https://backboard.railway.com/graphql/v2"
+  const auth = bearerJson(input.token)
   const name = slug(input.name, "opencode-relay")
-  const subdomain = (await platformApi("Cloudflare", `${base}/workers/subdomain`, { headers: auth }, secrets, [], input?.lang))
-    ?.result?.subdomain
-  if (!subdomain) {
-    throw new Error(
-      tr(
-        input,
-        "This Cloudflare account has no workers.dev subdomain yet. Open Workers & Pages once in the Cloudflare dashboard.",
-        "این حساب Cloudflare هنوز زیر دامنهٔ workers.dev ندارد. یک‌بار بخش Workers & Pages را در داشبورد Cloudflare باز کنید.",
-      ),
-    )
-  }
-  const form = new FormData()
-  form.append(
-    "metadata",
-    new Blob(
-      [
-        JSON.stringify({
-          main_module: "worker.js",
-          compatibility_date: "2025-01-01",
-          bindings: [{ type: "secret_text", name: "RELAY_TOKEN", text: access }],
-        }),
-      ],
-      { type: "application/json" },
-    ),
-  )
-  form.append("worker.js", new Blob([CLOUDFLARE_SOURCE], { type: "application/javascript+module" }), "worker.js")
-  await platformApi(
-    "Cloudflare",
-    `${base}/workers/scripts/${encodeURIComponent(name)}`,
-    { method: "PUT", headers: auth, body: form },
-    secrets,
-    [],
-    input?.lang,
-  )
-  try {
-    await platformApi(
-      "Cloudflare",
-      `${base}/workers/scripts/${encodeURIComponent(name)}/subdomain`,
-      {
-        method: "POST",
-        headers: { ...auth, "content-type": "application/json" },
-        body: JSON.stringify({ enabled: true }),
-      },
+
+  const gql = async (label, query, variables) => {
+    const data = await platformApi(
+      label,
+      gqlUrl,
+      { method: "POST", headers: auth, body: JSON.stringify({ query, variables }) },
       secrets,
       [],
       input?.lang,
     )
-  } catch (e) {
-    await fetch(`${base}/workers/scripts/${encodeURIComponent(name)}`, { method: "DELETE", headers: auth, signal: AbortSignal.timeout(30000) }).catch(() => {})
-    throw e
+    if (Array.isArray(data?.errors) && data.errors.length) {
+      throw new Error(`${label}: ${data.errors[0]?.message || "request failed"}`)
+    }
+    return data?.data ?? {}
   }
+
+  let workspaceId = String(input.workspaceId || "").trim()
+  if (!workspaceId) {
+    const me = await gql("Railway", "query { me { workspaces { id } } }", {}).catch(() => null)
+    workspaceId = String(me?.me?.workspaces?.[0]?.id || "").trim()
+  }
+
+  let projectId = ""
+  let environmentId = ""
+
+  const listed = await gql(
+    "Railway(list)",
+    `query { me { workspaces { id projects { edges { node { id name description environments { edges { node { id name } } } } } } } } }`,
+    {},
+  ).catch(() => null)
+
+  const wanted = String(input.projectId || "").trim()
+  const projects = []
+  for (const w of listed?.me?.workspaces ?? []) {
+    for (const e of w.projects?.edges ?? []) projects.push(e.node)
+  }
+  const useProject = (p) => {
+    projectId = String(p.id)
+    environmentId = String(p.environments?.edges?.[0]?.node?.id || "")
+  }
+  const tagProject = async () => {
+    await gql(
+      "Railway(projectUpdate)",
+      `mutation($id: String!, $input: ProjectUpdateInput!) { projectUpdate(id: $id, input: $input) { id } }`,
+      { id: projectId, input: { description: RAILWAY_POOL_TAG } },
+    ).catch(() => null)
+  }
+
+  const named = wanted ? projects.find((p) => p.id === wanted) : null
+  const tagged = projects.find((p) => String(p.description || "").includes(RAILWAY_POOL_TAG))
+  if (named) {
+    useProject(named)
+  } else if (tagged) {
+    useProject(tagged)
+  } else if (projects.length > 0) {
+    useProject(projects[0])
+    await tagProject()
+  } else {
+    const project = await gql(
+      "Railway(projectCreate)",
+      `mutation($input: ProjectCreateInput!) { projectCreate(input: $input) { id name environments { edges { node { id name } } } } }`,
+      { input: { name: railwayProjectName(), ...(workspaceId ? { workspaceId } : {}) } },
+    )
+    projectId = String(project?.projectCreate?.id || "")
+    if (!projectId) throw new Error(tr(input, "Railway did not return a project id.", "Railway شناسهٔ پروژه را برنگرداند."))
+    environmentId = String(project?.projectCreate?.environments?.edges?.[0]?.node?.id || "")
+    await tagProject()
+  }
+
+  const serviceName = relayServiceName(name, input.region)
+  const created = await gql(
+    "Railway(serviceCreate)",
+    `mutation($input: ServiceCreateInput!) { serviceCreate(input: $input) { id name } }`,
+    { input: { projectId, name: serviceName, ...(environmentId ? { environmentId } : {}) } },
+  ).catch((err) => {
+    throw new Error(
+      tr(
+        input,
+        `Railway refused to add a relay service: ${err?.message || err}. A new Railway account may create 25 services per day, counted per account and including deleted ones. The counter resets within 24 hours of the first creation of the day; delete an old relay, or try again later.`,
+        `Railway از افزودن سرویس رله خودداری کرد: ${err?.message || err}. هر حساب تازهٔ Railway روزانه ۲۵ سرویس می‌سازد و این شمارش به‌ازای حساب است و سرویس‌های حذف‌شده را هم می‌شمارد. شمارنده حداکثر ۲۴ ساعت بعد از اولین ساخت همان روز صفر می‌شود؛ یک رلهٔ قدیمی را حذف کنید یا بعداً دوباره امتحان کنید.`,
+      ),
+    )
+  })
+  const serviceId = String(created?.serviceCreate?.id || "")
+  if (!serviceId) throw new Error(tr(input, "Railway did not return a service id.", "Railway شناسهٔ سرویس را برنگرداند."))
+
+  const region = RAILWAY_REGIONS.some((r) => r.id === input.region) ? String(input.region) : ""
+  if (region && environmentId) {
+    await gql(
+      "Railway(region)",
+      `mutation($serviceId: String!, $environmentId: String!, $input: ServiceInstanceUpdateInput!) {
+         serviceInstanceUpdate(serviceId: $serviceId, environmentId: $environmentId, input: $input)
+       }`,
+      {
+        serviceId,
+        environmentId,
+        input: { multiRegionConfig: { [region]: { numReplicas: 1 } } },
+      },
+    )
+  }
+
+  await gql(
+    "Railway(variables)",
+    `mutation($input: VariableCollectionUpsertInput!) { variableCollectionUpsert(input: $input) }`,
+    {
+      input: {
+        projectId,
+        environmentId,
+        serviceId,
+        variables: { OPENCODE_CHAT_RELAY_TOKEN: access },
+        skipDeploys: true,
+      },
+    },
+  )
+
+  const tar = createTarGz()
+  const upUrl = `https://backboard.railway.com/project/${projectId}/environment/${environmentId}/up?serviceId=${encodeURIComponent(serviceId)}&message=${encodeURIComponent("opencode-chat relay")}`
+  const upRes = await fetch(upUrl, {
+    method: "POST",
+    headers: { authorization: `Bearer ${input.token}`, "content-type": "application/gzip" },
+    body: tar,
+    signal: AbortSignal.timeout(180000),
+  }).catch((e) => {
+    throw new Error(
+      tr(input, `Could not upload the relay to Railway: ${e?.message || e}`, `بارگذاری رله روی Railway ممکن نشد: ${e?.message || e}`),
+    )
+  })
+  if (!upRes.ok) {
+    const text = await upRes.text().catch(() => "")
+    throw new Error(
+      tr(
+        input,
+        `Railway rejected the relay upload (HTTP ${upRes.status}): ${cleanReason(undefined, text, secrets)}`,
+        `Railway بارگذاری رله را رد کرد (HTTP ${upRes.status}): ${cleanReason(undefined, text, secrets)}`,
+      ),
+    )
+  }
+
+  const domain = await gql(
+    "Railway(domain)",
+    `mutation($input: ServiceDomainCreateInput!) { serviceDomainCreate(input: $input) { domain } }`,
+    { input: { serviceId, environmentId } },
+  )
+  const host = String(domain?.serviceDomainCreate?.domain || "")
+  if (!host) throw new Error(tr(input, "Railway did not return a public domain.", "Railway دامنهٔ عمومی را برنگرداند."))
+
   return {
     name,
-    url: `https://${name}.${subdomain}.workers.dev`,
+    url: `https://${host}`,
     buffered: false,
-    runtime: "cloudflare-worker",
-    account,
+    runtime: "node-bun-ciphers",
+    region: String(input.region || ""),
+    serviceId,
+    projectId,
+    environmentId,
   }
 }
 
@@ -1279,14 +1350,20 @@ async function verifyDeployedRelay(url, token, platform) {
   let status = 0
   let egress = ""
   let instance = ""
-  const tries = platform === "cloudflare" ? 12 : 6
+  // A fresh container service needs a few seconds to come up, so the service
+  // platforms get more attempts and a longer interval than the others.
+  const tries = SERVICE_PLATFORMS.has(platform) ? 20 : 6
+  const interval = SERVICE_PLATFORMS.has(platform) ? 3000 : 2000
   for (let i = 0; i < tries; i++) {
     try {
       const headers =
-        platform === "cloudflare" || platform === "vercel"
-          ? { "x-relay-key": token, "x-relay-control": "ping" }
-          : { "x-relay-key": token, "x-relay-target": "https://opencode.ai", "x-relay-path": "/inference/v1/models" }
-      const r = await fetch(url, { headers, signal: AbortSignal.timeout(15000) })
+        platform === "netlify"
+          ? { "x-relay-key": token, "x-relay-target": "https://opencode.ai", "x-relay-path": "/inference/v1/models" }
+          : { "x-relay-key": token, "x-relay-control": "ping" }
+      const r = await fetch(url, {
+        headers,
+        signal: AbortSignal.timeout(15000),
+      })
       status = r.status
       egress = r.headers.get("x-relay-egress") || ""
       instance = r.headers.get("x-relay-instance") || ""
@@ -1302,16 +1379,19 @@ async function verifyDeployedRelay(url, token, platform) {
     } catch {
       status = 0
     }
-    await sleep(2000)
+    await sleep(interval)
   }
   return { reachable: false, status, egress, instance }
 }
 
-// One-click deploy and save relay into state
 export async function deployAndAddRelay(input) {
   if (!PLATFORMS.includes(input?.platform)) {
     throw new Error(
-      tr(input, "Platform must be one of Vercel, Netlify, or Cloudflare.", "پلتفرم باید یکی از Vercel، Netlify یا Cloudflare باشد."),
+      tr(
+        input,
+        "Platform must be one of Vercel, Netlify or Railway.",
+        "پلتفرم باید یکی از Vercel، Netlify یا Railway باشد.",
+      ),
     )
   }
   const token = resolvePlatformToken(input.platform, input)
@@ -1323,8 +1403,8 @@ export async function deployAndAddRelay(input) {
   const made =
     deployInput.platform === "netlify"
       ? await deployNetlify(deployInput, access)
-      : deployInput.platform === "cloudflare"
-        ? await deployCloudflare(deployInput, access)
+      : deployInput.platform === "railway"
+        ? await deployRailway(deployInput, access)
         : await deployVercel(deployInput, access)
 
   const check = await verifyDeployedRelay(made.url, access, deployInput.platform)
@@ -1335,11 +1415,20 @@ export async function deployAndAddRelay(input) {
     platform: deployInput.platform,
     url: made.url,
     token: access,
+    // Kept per relay so a later delete can still reach the provider when the
+    // user chose not to save the platform token. Without it, turning "remember"
+    // off would make the deployed relay impossible to remove from the panel.
+    apiToken: token,
     region: made.region || "",
     runtime: made.runtime,
     buffered: !!made.buffered,
     siteId: made.siteId || "",
     account: made.account || "",
+    serviceId: made.serviceId || "",
+    projectId: made.projectId || "",
+    environmentId: made.environmentId || "",
+    projectName: made.projectName || "",
+    teamId: made.teamId || "",
     enabled: true,
     status: check.reachable ? "healthy" : `HTTP ${check.status || 0}`,
     lastEgress: check.egress || "",
@@ -1349,7 +1438,7 @@ export async function deployAndAddRelay(input) {
   }
   if (check.egress) liveEgress.set(id, check.egress)
   if (check.instance) liveInstance.set(id, check.instance)
-  if (made.runtime === "bun" || deployInput.platform === "vercel") bunRelays.add(id)
+  if (made.runtime === "bun" || deployInput.platform === "vercel" || SERVICE_PLATFORMS.has(deployInput.platform)) bunRelays.add(id)
   state.relays.push(entry)
   if (!state.activeId) state.activeId = id
   saveState()
@@ -1360,76 +1449,230 @@ export async function deployAndAddRelay(input) {
   return entry
 }
 
-// Add an existing custom/already-deployed relay URL
-export async function addCustomRelay(input) {
-  const url = String(input.url || "").trim()
-  const token = String(input.token || input.apiToken || "").trim()
-  const name = String(input.name || "").trim() || "custom-relay"
-  const platform = PLATFORMS.includes(input.platform) ? input.platform : "vercel"
-  let parsed
+
+// One attempt of a real completion through this relay only. Reaching a relay
+// is not the same as a model answering through it (a rate-limited relay still
+// serves the model list), so the relay test reports both.
+async function relayModelAttempt(relay, { model, apiKey, reasoningEffort }) {
+  const base = String(state.originalUrls?.opencode || DEFAULT_PROVIDER_URLS.opencode).replace(/\/+$/, "")
+  const completion = {
+    model,
+    messages: [{ role: "user", content: "Reply with the single word: ok" }],
+    max_tokens: 16,
+    stream: false,
+  }
+  // The active chat session can carry a reasoning variant; without it the test
+  // measures a different request than the one chat actually sends.
+  if (reasoningEffort) completion.reasoning_effort = reasoningEffort
+  const body = Buffer.from(JSON.stringify(completion))
+  const spec = buildRelayRequest(
+    `${base}/chat/completions`,
+    "POST",
+    {
+      authorization: `Bearer ${apiKey || "public"}`,
+      "content-type": "application/json",
+      accept: "application/json",
+      // The engine names itself on every request; a test that does not would
+      // not be measuring the same thing as a chat.
+      "user-agent": "opencode/relay-test",
+      "x-opencode-client": "opencode-chat",
+    },
+    body,
+    relay,
+    { avoidSpent: true },
+  )
+  const started = now()
+  let res
   try {
-    parsed = new URL(url)
-  } catch {
-    throw new Error(tr(input, "The relay URL is not valid.", "آدرس URL رله معتبر نیست."))
+    res = await fetch(spec.url, { ...spec.init, signal: AbortSignal.timeout(45000) })
+  } catch (e) {
+    return { kind: "network", ok: false, status: 0, ms: now() - started, error: String(e?.message || e).slice(0, 160) }
   }
-  const isLocalHost =
-    parsed.hostname === "127.0.0.1" ||
-    parsed.hostname === "localhost" ||
-    parsed.hostname === "[::1]" ||
-    parsed.hostname === "::1"
-  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLocalHost)) {
-    throw new Error(
-      tr(
-        input,
-        "The relay URL must start with https://; http is only allowed for localhost.",
-        "آدرس رله باید با https:// شروع شود؛ http فقط برای localhost مجاز است.",
-      ),
-    )
-  }
-  if (!token)
-    throw new Error(tr(input, "The relay access token (x-relay-key) is required.", "توکن دسترسی رله (x-relay-key) الزامی است."))
-  const id = `relay-${crypto.randomBytes(4).toString("hex")}`
-  const entry = {
-    id,
-    name,
-    platform,
-    url: parsed.toString().replace(/\/$/, ""),
-    token,
-    region: input.region || "",
-    runtime: platform === "cloudflare" ? "cloudflare-worker" : platform === "netlify" ? "node-bun-ciphers" : "bun",
-    buffered: platform === "netlify",
-    enabled: true,
-    status: "untested",
-    lastEgress: "",
-    lastInstance: "",
-    createdAt: now(),
-    stats: { ok: 0, refused: 0, limited: 0, redirected: 0, failed: 0, daily: {} },
-  }
-  state.relays.push(entry)
-  if (!state.activeId) state.activeId = id
-  saveState()
+  const text = await res.text().catch(() => "")
+  let data = null
   try {
-    await testRelayById(id, input?.lang)
+    data = text ? JSON.parse(text) : null
   } catch {}
-  return state.relays.find((r) => r.id === id)
+  const content = data?.choices?.[0]?.message?.content
+  const egress = res.headers.get("x-relay-egress") || ""
+  const instance = res.headers.get("x-relay-instance") || ""
+  // A relay that sits on an address known to be used up says so at once, without
+  // calling the provider: it asks for another instance, it does not fail.
+  if (res.status === 409 && res.headers.get("x-relay-rotate") === "1") {
+    return { kind: "rotate", ok: false, status: 409, ms: now() - started, egress, instance }
+  }
+  if (res.ok && Array.isArray(data?.choices) && data.choices.length > 0) {
+    return {
+      kind: "ok",
+      ok: true,
+      status: res.status,
+      ms: now() - started,
+      egress,
+      instance,
+      model: String(data.model || model),
+      reply: typeof content === "string" ? content.trim().slice(0, 80) : "",
+      error: "",
+    }
+  }
+  const error = res.status === 401 && /Unauthorized relay request/i.test(text)
+    ? "relay token rejected"
+    : cleanReason(data, text, [relay.token, relay.apiToken, apiKey])
+  return {
+    kind: res.status === 429 ? "limited" : "error",
+    ok: false,
+    status: res.status,
+    ms: now() - started,
+    egress,
+    instance,
+    model: String(data?.model || model),
+    reply: "",
+    error,
+    retryAfter: res.headers.get("retry-after") || "",
+  }
 }
 
-// Test a single relay's reachability, latency, runtime, and outbound IP
-export async function testRelayById(id, lang = "en") {
-  if (String(id).startsWith("psiphon:")) {
-    const region = String(id).slice("psiphon:".length).toUpperCase()
-    const result = await psiphonTestRegion(region, lang)
-    logRelayEvent(result.ok ? "info" : "warn", `Local tunnel ${region} test ${result.ok ? "succeeded" : "failed"} (${result.latency || 0}ms)`, {
-      relayId: id,
-      egress: result.egress,
-    })
-    return result
+// Tests a relay the way a chat request actually uses it. A relay is a function:
+// every test wakes a fresh instance, and the free tier of the provider limits
+// by exit address, so one cold attempt used to report "HTTP 429" for a relay
+// that chat serves fine a moment later. The chat path already handles this: on
+// a 429 it marks the address as used up and moves to another instance, up to
+// the configured number of rotations. The test now does exactly that, on this
+// one relay only. What it learns about the provider is kept (an address that
+// answered 429 is noted as used up, for the chat's benefit); what belongs to
+// the user's routing is not touched: the primary route, the cooldowns and the
+// statistics are what they were.
+async function probeRelayInference(relay, { model, apiKey, reasoningEffort, lang }) {
+  const maxSpins = Math.max(0, Math.min(10, Number(state.relayRotations ?? 4)))
+  const canRotate = bunRelays.has(relay.id) || relay.platform === "vercel" || SERVICE_PLATFORMS.has(relay.platform)
+  const attempts = []
+  let last = null
+  for (let spin = 0; spin <= maxSpins; spin++) {
+    const attempt = await relayModelAttempt(relay, { model, apiKey, reasoningEffort })
+    attempts.push(attempt)
+    last = attempt
+    if (attempt.kind === "ok") return { ...attempt, attempts: attempts.length, rotated: spin > 0 }
+    if (attempt.kind === "network") break
+    // A 429 here is evidence for THIS test only. The test must not add the
+    // address to the chat path's used-up book, or a later test would start by
+    // avoiding the address it is supposed to measure.
+    if (attempt.kind === "limited") {
+      if (canRotate && spin < maxSpins && (await rotateRelayInstance(relay, { record: false }))) continue
+      break
+    }
+    if (attempt.kind === "rotate") {
+      if (canRotate && spin < maxSpins && (await rotateRelayInstance(relay, { record: false }))) continue
+      break
+    }
+    break
   }
+  const limited = attempts.find((a) => a.kind === "limited")
+  const rotated = attempts.some((a) => a.kind === "rotate")
+  const network = attempts.some((a) => a.kind === "network")
+  const total = attempts.reduce((n, a) => n + a.ms, 0)
+  const out = {
+    ok: false,
+    status: last?.status ?? 0,
+    ms: total,
+    model,
+    reply: "",
+    attempts: attempts.length,
+    rotated: attempts.length > 1,
+    egress: last?.egress || "",
+    instance: last?.instance || "",
+  }
+  if (limited) {
+    out.status = 429
+    out.error = limited.error || ""
+  } else if (rotated) {
+    // The relay itself said "this address is used up" and no fresh one was
+    // found: a limit, the same as a 429, not a relay error.
+    out.status = 429
+    out.error = ""
+  } else if (network) {
+    out.status = 0
+    out.error = last?.error || ""
+  } else {
+    out.error = last?.error || ""
+  }
+  return out
+}
+
+// Folds the model probe into the relay's status. The relay is healthy, and a
+// limit on it is cleared, only when a model answered through it. Without a
+// model probe the old rule stands: reachable means healthy.
+function settleRelayTest(relay, inference, lang) {
+  if (!inference) {
+    relay.cooldownUntil = 0
+    relay.exhaustedUntil = 0
+    return
+  }
+  if (inference.ok) {
+    relay.status = "healthy"
+    relay.lastError = ""
+    relay.cooldownUntil = 0
+    relay.exhaustedUntil = 0
+    return
+  }
+  const tries = inference.attempts > 1 ? ` (${inference.attempts} attempts, ${inference.rotated ? "with" : "without"} a new instance)` : ""
+  const reason = inference.error ? `: ${inference.error}` : ""
+  if (inference.status === 429) {
+    relay.status = "HTTP 429"
+    relay.lastError = inference.error
+      ? tr(
+          lang,
+          `opencode.ai rate limit through this relay (HTTP 429)${tries}: ${inference.error}`,
+          `محدودیت مصرف opencode.ai از طریق این رله (HTTP 429)${tries}: ${inference.error}`,
+        )
+      : tr(
+          lang,
+          `Every address this relay could get is rate limited (HTTP 429)${tries}`,
+          `همهٔ آدرس‌هایی که این رله در اختیار داشت محدود بوده‌اند (HTTP 429)${tries}`,
+        )
+  } else if (inference.status > 0) {
+    relay.status = `HTTP ${inference.status}`
+    relay.lastError = tr(
+      lang,
+      `The model did not answer through this relay (HTTP ${inference.status})${reason}`,
+      `مدل از طریق این رله جواب نداد (HTTP ${inference.status})${reason}`,
+    )
+  } else {
+    // The ping just proved the relay is reachable; what failed is the model
+    // call through it (a timeout, a reset), so say that instead.
+    relay.status = "untested"
+    relay.lastError = tr(
+      lang,
+      `The model did not answer through this relay (no HTTP status): ${inference.error}${tries}`,
+      `مدل از طریق این رله جواب نداد (بدون کد HTTP): ${inference.error}${tries}`,
+    )
+  }
+}
+
+// Tests one relay. `options.model` (and optionally `options.apiKey`) adds a
+// real model call through the relay after the reachability check; without a
+// model the test only checks that the relay can be reached.
+export async function testRelayById(id, lang = "en", options = {}) {
   const relay = state.relays.find((r) => r.id === id)
   if (!relay) throw new Error(tr(lang, "Relay not found.", "رله پیدا نشد."))
+  const model = typeof options.model === "string" ? options.model.trim() : ""
+  const apiKey = typeof options.apiKey === "string" ? options.apiKey : ""
+  const reasoningEffort = typeof options.reasoningEffort === "string" ? options.reasoningEffort : ""
+
   const start = now()
+  // From here until the model has answered the relay is "testing", whatever it
+  // was before: a relay that reads healthy must not keep that while a new test
+  // is on its way to a 429. One write here, one at the end.
+  relay.status = "testing"
+  relay.lastError = ""
+  saveState()
   try {
-    // First try ping control if Vercel/Cloudflare
+    // Step 1: is the relay there at all? Its own ping answers with the
+    // instance and the address that instance sends from. Nothing below writes
+    // the relay's status until the model has answered, so a relay is never
+    // shown as healthy between its ping and a rate-limited model answer.
+    let reachable = false
+    let runtime = ""
+    let egress = ""
+    let instance = ""
     const pingRes = await fetch(relay.url, {
       headers: {
         "x-relay-key": relay.token || "",
@@ -1441,82 +1684,75 @@ export async function testRelayById(id, lang = "en") {
     if (pingRes.ok && (pingRes.headers.get("content-type") || "").includes("json")) {
       const data = await pingRes.json().catch(() => ({}))
       if (data.egress || data.runtime) {
-        relay.latency = now() - start
-        relay.status = "healthy"
-        relay.lastError = ""
-        relay.cooldownUntil = 0
-        relay.exhaustedUntil = 0
-        if (data.egress) {
-          liveEgress.set(relay.id, data.egress)
-          relay.lastEgress = data.egress
-        }
-        if (data.instance) {
-          liveInstance.set(relay.id, data.instance)
-          relay.lastInstance = data.instance
-        }
-        if (trustedRuntime(data.runtime || rt)) bunRelays.add(relay.id)
-        saveState()
-        logRelayEvent("info", `Relay "${relay.name}" test succeeded (${relay.latency}ms)`, {
-          relayId: relay.id,
-          egress: relay.lastEgress,
-        })
-        return {
-          ok: true,
-          latency: relay.latency,
-          egress: relay.lastEgress,
-          instance: relay.lastInstance,
-          runtime: data.runtime || rt || relay.runtime,
-        }
+        reachable = true
+        runtime = data.runtime || rt || relay.runtime
+        egress = String(data.egress || "")
+        instance = String(data.instance || "")
+        if (trustedRuntime(runtime)) bunRelays.add(relay.id)
       }
     } else {
       await pingRes.body?.cancel().catch(() => {})
     }
 
-    // Fallback test via catalog request (for Netlify or relays without ping handler)
-    const catRes = await fetch(relay.url, {
-      headers: {
-        "x-relay-key": relay.token || "",
-        "x-relay-target": "https://opencode.ai",
-        "x-relay-path": "/inference/v1/models",
-      },
-      signal: AbortSignal.timeout(15000),
-    })
-    const egress = catRes.headers.get("x-relay-egress") || ""
-    const inst = catRes.headers.get("x-relay-instance") || ""
-    const catRt = catRes.headers.get("x-relay-runtime") || ""
-    await catRes.body?.cancel().catch(() => {})
-    relay.latency = now() - start
-    if (catRes.ok) {
-      relay.status = "healthy"
-      relay.lastError = ""
-      relay.cooldownUntil = 0
-      relay.exhaustedUntil = 0
-      if (egress) {
-        liveEgress.set(relay.id, egress)
-        relay.lastEgress = egress
-      }
-      if (inst) {
-        liveInstance.set(relay.id, inst)
-        relay.lastInstance = inst
-      }
-      if (egress && trustedRuntime(catRt)) bunRelays.add(relay.id)
-      saveState()
-      logRelayEvent("info", `Relay "${relay.name}" test succeeded (${relay.latency}ms)`, {
-        relayId: relay.id,
-        egress: relay.lastEgress,
+    if (!reachable) {
+      // The ping is not served (a relay behind Vercel's Deployment Protection
+      // answers it with a login page, for example): ask for the model list
+      // through the relay instead, which carries the relay's own headers.
+      const catRes = await fetch(relay.url, {
+        headers: {
+          "x-relay-key": relay.token || "",
+          "x-relay-target": "https://opencode.ai",
+          "x-relay-path": "/inference/v1/models",
+        },
+        signal: AbortSignal.timeout(15000),
       })
-      return {
-        ok: true,
-        latency: relay.latency,
-        egress: relay.lastEgress,
-        instance: relay.lastInstance,
-        runtime: catRt || relay.runtime,
+      egress = catRes.headers.get("x-relay-egress") || ""
+      instance = catRes.headers.get("x-relay-instance") || ""
+      runtime = catRes.headers.get("x-relay-runtime") || ""
+      await catRes.body?.cancel().catch(() => {})
+      if (!catRes.ok) {
+        relay.status = `HTTP ${catRes.status}`
+        relay.lastError = tr(lang, `HTTP status code ${catRes.status}`, `کد وضعیت HTTP ${catRes.status}`)
+        saveState()
+        return { ok: false, status: catRes.status, error: relay.lastError }
       }
+      if (egress && trustedRuntime(runtime)) bunRelays.add(relay.id)
     }
-    relay.status = `HTTP ${catRes.status}`
-    relay.lastError = tr(lang, `HTTP status code ${catRes.status}`, `کد وضعیت HTTP ${catRes.status}`)
+
+    // Step 2: a model call through the relay. It can move to another instance
+    // (each instance sends from its own address), so the address the relay is
+    // shown with comes from this answer, never from the ping.
+    const inference = model ? await probeRelayInference(relay, { model, apiKey, reasoningEffort, lang }) : null
+    const finalEgress = inference?.egress || egress
+    const finalInstance = inference?.instance || instance
+    if (finalEgress) {
+      liveEgress.set(relay.id, finalEgress)
+      relay.lastEgress = finalEgress
+    }
+    if (finalInstance) {
+      liveInstance.set(relay.id, finalInstance)
+      relay.lastInstance = finalInstance
+    }
+    relay.latency = inference?.ms || now() - start
+    settleRelayTest(relay, inference, lang)
     saveState()
-    return { ok: false, status: catRes.status, error: relay.lastError }
+    const ok = inference ? inference.ok : true
+    logRelayEvent(ok ? "info" : "warn", `Relay "${relay.name}" tested (${relay.latency}ms)`, {
+      relayId: relay.id,
+      egress: relay.lastEgress,
+      model: inference?.model || "",
+      inferenceStatus: inference?.status,
+      attempts: inference?.attempts || 1,
+    })
+    return {
+      ok,
+      latency: relay.latency,
+      egress: relay.lastEgress,
+      instance: relay.lastInstance,
+      runtime: runtime || relay.runtime,
+      error: inference && !inference.ok ? relay.lastError : undefined,
+      inference,
+    }
   } catch (e) {
     relay.status = "unreachable"
     relay.lastError = String(e?.message || e).slice(0, 160)
@@ -1526,18 +1762,6 @@ export async function testRelayById(id, lang = "en") {
 }
 
 export async function recycleRelayById(id, lang = "en") {
-  if (String(id).startsWith("psiphon:")) {
-    const region = String(id).slice("psiphon:".length).toUpperCase()
-    const before = psiphonEntryById(id)?.lastEgress || ""
-    const renewed = await psiphonRenew(region, lang, false)
-    const entry = psiphonEntryById(id)
-    return {
-      ok: renewed && !!entry && entry.lastEgress !== before,
-      egress: entry?.lastEgress || "",
-      instance: entry?.lastInstance || "",
-      spentCount: entry?.spentCount || 0,
-    }
-  }
   const relay = state.relays.find((r) => r.id === id)
   if (!relay) throw new Error(tr(lang, "Relay not found.", "رله پیدا نشد."))
   const ok = await rotateRelayInstance(relay)
@@ -1556,20 +1780,95 @@ export async function recycleRelayById(id, lang = "en") {
   }
 }
 
-export function deleteRelayById(id, lang = "en") {
-  if (String(id).startsWith("psiphon:")) {
-    throw new Error(
-      tr(
-        lang,
-        "Local tunnel regions are managed from the tunnel panel, not as cloud relays.",
-        "منطقه‌های تونل محلی از پنل تونل مدیریت می‌شوند، نه به‌عنوان رلهٔ ابری.",
-      ),
-    )
+// Removes the deployed resource on the platform itself, so deleting a relay in
+// the panel does not leave a function or container running on the provider.
+// Returns { removed, skipped, error }:
+//   removed  the provider confirmed the resource is gone
+//   skipped  nothing to remove, or no saved token to authenticate with
+//   error    the provider refused; the caller keeps the relay so the user can
+//            retry instead of silently orphaning a billed resource
+async function removeDeployedRelay(relay, lang) {
+  const platform = relay.platform
+  const token = String(state.savedTokens?.[platform] || relay.apiToken || "")
+  if (token.length < 8) {
+    return { skipped: "no token was kept for this platform" }
   }
+  const auth = bearerJson(token)
+  const secrets = [token, relay.token]
+  try {
+    if (platform === "railway") {
+      if (!relay.serviceId) return { skipped: "no Railway service id on this relay" }
+      const data = await platformApi(
+        "Railway",
+        "https://backboard.railway.com/graphql/v2",
+        {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({
+            query: `mutation($id: String!) { serviceDelete(id: $id) }`,
+            variables: { id: relay.serviceId },
+          }),
+        },
+        secrets,
+        [],
+        lang,
+      )
+      if (Array.isArray(data?.errors) && data.errors.length) {
+        throw new Error(String(data.errors[0]?.message || "Railway refused to delete the service"))
+      }
+      return { removed: true }
+    }
+    if (platform === "vercel") {
+      // A Vercel deployment lives inside a project; deleting the project is
+      // what actually stops it from being served and billed.
+      const project = String(relay.projectName || relay.name || "")
+      if (!project) return { skipped: "no Vercel project name on this relay" }
+      const team = relay.teamId ? `?teamId=${encodeURIComponent(relay.teamId)}` : ""
+      await platformApi(
+        "Vercel",
+        `https://api.vercel.com/v9/projects/${encodeURIComponent(project)}${team}`,
+        { method: "DELETE", headers: auth },
+        secrets,
+        [404],
+        lang,
+      )
+      return { removed: true }
+    }
+    if (platform === "netlify") {
+      if (!relay.siteId) return { skipped: "no Netlify site id on this relay" }
+      await platformApi(
+        "Netlify",
+        `https://api.netlify.com/api/v1/sites/${encodeURIComponent(relay.siteId)}`,
+        { method: "DELETE", headers: auth },
+        secrets,
+        [404],
+        lang,
+      )
+      return { removed: true }
+    }
+  } catch (e) {
+    return { error: String(e?.message || e) }
+  }
+  return { skipped: "this platform has nothing to remove" }
+}
+
+export async function deleteRelayById(id, lang = "en") {
   const idx = state.relays.findIndex((r) => r.id === id)
   if (idx < 0) throw new Error(tr(lang, "Relay not found.", "رله پیدا نشد."))
   const removed = state.relays[idx]
-  state.relays.splice(idx, 1)
+  const remote = await removeDeployedRelay(removed, lang)
+  if (remote.error) {
+    throw new Error(
+      tr(
+        lang,
+        `The relay was not deleted: ${remote.error}. Nothing was changed, so you can retry.`,
+        `رله حذف نشد: ${remote.error}. چیزی تغییر نکرد، پس می‌توانید دوباره تلاش کنید.`,
+      ),
+    )
+  }
+  const at = state.relays.findIndex((r) => r.id === id)
+  if (at < 0) throw new Error(tr(lang, "Relay not found.", "رله پیدا نشد."))
+  state.relays.splice(at, 1)
   spentEgress.delete(id)
   liveEgress.delete(id)
   liveInstance.delete(id)
@@ -1577,18 +1876,53 @@ export function deleteRelayById(id, lang = "en") {
   if (state.activeId === id) {
     state.activeId = state.relays.find((r) => r.enabled !== false)?.id || ""
   }
-  // Never leave the master switch latently on after the last route is gone.
   if (!hasRelayCapacity()) state.enabled = false
   saveState()
-  logRelayEvent("info", `Relay "${removed.name}" deleted`)
+  logRelayEvent(
+    "info",
+    remote.removed
+      ? `Relay "${removed.name}" deleted here and on ${removed.platform}`
+      : `Relay "${removed.name}" deleted here (${remote.skipped || "nothing to remove on the platform"})`,
+  )
+  return {
+    removed: Boolean(remote.removed),
+    skipped: remote.skipped || "",
+    platform: removed.platform,
+    name: removed.name,
+  }
+}
+
+// Deletes several relays in one call, one after another, through the same
+// path as the single delete: the platform copy goes first, and a relay whose
+// provider refuses stays in the list. A refusal never stops the others, so
+// the caller gets a per-relay result and can show exactly what is left.
+export async function deleteRelaysById(ids, lang = "en") {
+  const wanted = []
+  for (const raw of Array.isArray(ids) ? ids : []) {
+    // Relay ids are strings; anything else in the list is not an id.
+    const id = typeof raw === "string" ? raw.trim() : ""
+    if (id && !wanted.includes(id)) wanted.push(id)
+  }
+  const deleted = []
+  const failed = []
+  for (const id of wanted) {
+    try {
+      deleted.push({ id, ...(await deleteRelayById(id, lang)) })
+    } catch (err) {
+      failed.push({
+        id,
+        name: state.relays.find((r) => r.id === id)?.name || id,
+        error: String(err?.message ?? err),
+      })
+    }
+  }
+  return { deleted, failed }
 }
 
 export function updateRelayConfig(patch) {
   if (typeof patch.enabled === "boolean") state.enabled = patch.enabled
   if (typeof patch.rotate === "boolean") {
     state.rotate = patch.rotate
-    // Rotation and a fixed primary are mutually exclusive: turning rotation
-    // on returns the policy to automatic.
     if (patch.rotate) state.activeId = ""
   }
   if (typeof patch.activeId === "string") {
@@ -1598,9 +1932,6 @@ export function updateRelayConfig(patch) {
     } else if (id === "direct") {
       state.activeId = "direct"
       state.allowDirect = true
-      state.rotate = false
-    } else if (/^psiphon:[A-Za-z]{2}$/.test(id)) {
-      state.activeId = `psiphon:${id.slice(8).toUpperCase()}`
       state.rotate = false
     } else if (state.relays.some((r) => r.id === id && r.enabled !== false)) {
       state.activeId = id
@@ -1646,7 +1977,9 @@ export function updateRelayConfig(patch) {
           r.cooldownUntil = 0
           r.exhaustedUntil = 0
           r.failures = 0
-          r.status = "healthy"
+          // Un-parking is not a test: the relay is healthy again only after a
+          // model answers through it, so it waits as untested until then.
+          r.status = "untested"
           spentEgress.delete(r.id)
           if (lastRouteInfo.blocked) {
             lastRouteInfo = { ...lastRouteInfo, blocked: false, blockedReason: "" }
@@ -1654,22 +1987,16 @@ export function updateRelayConfig(patch) {
         }
     }
   }
-  // Turning off the last route also turns off the master switch so the UI
-  // never shows a hidden "enabled" state with nothing to route through.
   if (!hasRelayCapacity()) state.enabled = false
   saveState()
   return getPublicState()
 }
 
 export function getPublicState() {
-  const psiphon = psiphonStatus()
   const activeId = (() => {
     const id = state.activeId
     if (!id || state.rotate) return ""
     if (id === "direct") return state.allowDirect ? "direct" : ""
-    if (id.startsWith("psiphon:")) {
-      return psiphon.regions.some((r) => `psiphon:${r.region}` === id) ? id : ""
-    }
     const relay = state.relays.find((r) => r.id === id)
     return relay && relay.enabled !== false ? id : ""
   })()
@@ -1686,10 +2013,11 @@ export function getPublicState() {
     savedTokens: {
       vercel: Boolean(state.savedTokens?.vercel),
       netlify: Boolean(state.savedTokens?.netlify),
-      cloudflare: Boolean(state.savedTokens?.cloudflare),
+      railway: Boolean(state.savedTokens?.railway),
     },
     savedAccount: state.savedAccount || "",
     lastRouteInfo,
+    staleCode: Boolean(staleCodeHint),
     relays: state.relays.map((r) => {
       const info = relayInfo(r.id)
       const s7 = aggregateWindowStats(r, 7)
@@ -1723,20 +2051,10 @@ export function getPublicState() {
         stats30d: s30,
       }
     }),
-    psiphon,
     events: recentEvents.slice(0, 30),
   }
 }
 
-export function getRelaySources() {
-  return {
-    vercel: VERCEL_SOURCE,
-    netlify: NETLIFY_SOURCE,
-    cloudflare: CLOUDFLARE_SOURCE,
-  }
-}
-
-// Convert upstream HTTPS URL (e.g. "https://opencode.ai/inference/openai/v1") to local gateway URL
 export function toLocalGatewayUrl(localOrigin, upstreamUrl) {
   const u = new URL(upstreamUrl)
   const scheme = u.protocol.replace(":", "")
@@ -1744,8 +2062,6 @@ export function toLocalGatewayUrl(localOrigin, upstreamUrl) {
   return `${base}${u.search}${u.hash}`
 }
 
-// OpenCode config is JSONC: comments and trailing commas are valid there. Keep a
-// single tolerant parser so routing can also be restored after relays are disabled.
 function parseConfigJsonc(raw) {
   const errors = []
   const value = parseJsonc(raw, errors, { allowTrailingComma: true, disallowComments: false })
@@ -1753,7 +2069,6 @@ function parseConfigJsonc(raw) {
   return value
 }
 
-// Sync opencode.json so enabled providers route through local relay gateway when relays are active
 export function syncEngineProviderRouting(configPath, localOrigin) {
   try {
     let raw = "{\n}\n"
@@ -1776,7 +2091,6 @@ export function syncEngineProviderRouting(configPath, localOrigin) {
     let next = raw
     for (const pid of managedProviders) {
       const currentUrl = parsed?.providers?.[pid]?.settings?.baseURL
-      // Record original non-loopback HTTPS baseURL if user had one configured
       if (
         typeof currentUrl === "string" &&
         currentUrl.startsWith("https://") &&
@@ -1794,7 +2108,7 @@ export function syncEngineProviderRouting(configPath, localOrigin) {
         const edits = modify(next, ["providers", pid, "settings", "baseURL"], gwUrl, { formattingOptions })
         next = applyEdits(next, edits)
       } else if (typeof currentUrl === "string" && currentUrl.includes("/app/relay-gateway/")) {
-        if (pid === "opencode" || pid === "agentrouter") {
+        if (pid === "opencode") {
           const edits = modify(next, ["providers", pid, "settings", "baseURL"], undefined, { formattingOptions })
           next = applyEdits(next, edits)
           try {

@@ -132,18 +132,32 @@ if [ "$NEEDS_BUILD" = "1" ]; then
   fi
 fi
 
-TARGET="$ROOT"
+# No workspace is passed by default: the panel must not open its own source
+# folder as a project. Only an explicit first argument becomes the workspace.
+TARGET=""
 if [ -n "$1" ] && [ -d "$1" ]; then
   TARGET="$(cd "$1" && pwd)"
 fi
 
 echo ""
 echo "  App:     $APP"
-echo "  Project: $TARGET"
+if [ -n "$TARGET" ]; then
+  echo "  Project: $TARGET"
+else
+  echo "  Project: (none — add a folder in the Projects dialog)"
+fi
 echo ""
 
 if [ -f "$APP/tools/launch.mjs" ]; then
-  exec node "$APP/tools/launch.mjs" --dir="$TARGET"
+  if [ -n "$TARGET" ]; then
+    exec node "$APP/tools/launch.mjs" --dir="$TARGET"
+  else
+    exec node "$APP/tools/launch.mjs"
+  fi
 else
-  exec node "$APP/server/server.mjs" --prod --open --dir="$TARGET"
+  if [ -n "$TARGET" ]; then
+    exec node "$APP/server/server.mjs" --prod --open --dir="$TARGET"
+  else
+    exec node "$APP/server/server.mjs" --prod --open
+  fi
 fi

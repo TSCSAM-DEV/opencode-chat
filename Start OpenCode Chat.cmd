@@ -75,25 +75,33 @@ if errorlevel 1 (
 )
 
 :build_done
-rem Where new chats point by default: the project folder that contains app\.
-rem Drop another folder onto this file to use that one instead.
-set "TARGET=%ROOT%"
+rem No workspace is passed by default: the panel must not open its own source
+rem folder as a project. Drop a folder onto this file to use it as the workspace.
+set "TARGET="
 if not "%~1"=="" (
   if exist "%~1\" (set "TARGET=%~1") else (for %%I in ("%~1") do set "TARGET=%%~dpI")
 )
-if "%TARGET:~-1%"=="\" set "TARGET=%TARGET:~0,-1%"
+if not "%TARGET%"=="" if "%TARGET:~-1%"=="\" set "TARGET=%TARGET:~0,-1%"
 
 echo.
 echo   App:     %APP%
-echo   Project: %TARGET%
+if defined TARGET (echo   Project: %TARGET%) else (echo   Project: none - add a folder in the Projects dialog)
 echo.
 
 rem Start the server hidden and detached, then let this console window close.
 rem The app's Exit button stops both the server and the OpenCode engine.
-if exist "%APP%\tools\launch.mjs" (
-  node "%APP%\tools\launch.mjs" --dir="%TARGET%"
+if defined TARGET (
+  if exist "%APP%\tools\launch.mjs" (
+    node "%APP%\tools\launch.mjs" --dir="%TARGET%"
+  ) else (
+    node "%APP%\server\server.mjs" --prod --open --dir="%TARGET%"
+  )
 ) else (
-  node "%APP%\server\server.mjs" --prod --open --dir="%TARGET%"
+  if exist "%APP%\tools\launch.mjs" (
+    node "%APP%\tools\launch.mjs"
+  ) else (
+    node "%APP%\server\server.mjs" --prod --open
+  )
 )
 if errorlevel 1 (
   echo.

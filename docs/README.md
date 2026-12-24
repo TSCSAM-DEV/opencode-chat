@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="https://nodejs.org"><img alt="Node.js" src="https://img.shields.io/badge/Node.js-20%2B-339933?logo=nodedotjs&logoColor=white"></a>
-  <a href="https://github.com/TSCSAM-DEV/opencode-chat/releases"><img alt="Version" src="https://img.shields.io/badge/version-1.15.0-blue"></a>
+  <a href="https://github.com/TSCSAM-DEV/opencode-chat/releases"><img alt="Version" src="https://img.shields.io/badge/version-1.15.25-blue"></a>
   <a href="https://opencode.ai"><img alt="OpenCode" src="https://img.shields.io/badge/OpenCode-v2-4B74E1"></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey">
 </p>
@@ -58,7 +58,7 @@ or **Settings → General → Language** to switch. The choice is saved in `loca
 | 🧠 **Model limits** | Curated `model-limits.json` catalog, sync into `opencode.json`, and a settings tab for review |
 | ⚙️ **OpenCode settings** | Full `opencode.jsonc` editor (permissions, MCP, plugins, advanced) minus theme/keybinds |
 | 🛡️ **Security** | Engine token never reaches the browser; local proxy with Host/Origin allowlists, CSP, nosniff, body limits |
-| 🔁 **Relays** | Opt-in Vercel, Netlify and Cloudflare relay deployment plus a local multi-region Psiphon tunnel. Direct, cloud relays and tunnel regions share one route pool with a selectable primary route, automatic rotation and 429/error failover across all three; every tunnel region can be tested and selected as primary |
+| 🔁 **Relays** | Opt-in Vercel, Netlify and Railway relay deployment. The direct connection and cloud relays share one route pool with a selectable primary route, automatic rotation and 429/error failover |
 | 🔄 **Engine updates** | Check npm, show the latest version, install and restart with streamed output |
 | 🚪 **Exit from the panel** | Prominent red power button stops the hidden server and the OpenCode engine in one click, with no console window left open |
 | 📦 **Versioning** | Panel version in the sidebar footer next to the settings button |
@@ -67,9 +67,14 @@ or **Settings → General → Language** to switch. The choice is saved in `loca
 
 - **Node.js 20+** (Node.js 22.5+ is recommended; the SQLite tool uses the built-in
   `node:sqlite` module)
-- **OpenCode engine** — `npm install -g @opencode/cli`
+- **OpenCode engine** — `npm install -g @opencode/cli` (the panel starts
+  `opencode serve --service`; the Linux launcher offers to install it if missing, while
+  on Windows it must be installed beforehand)
 - A modern browser (Chrome, Edge or Firefox; automated tests need Chrome)
-- Windows, Linux or macOS for the double-click launcher (`Start OpenCode Chat.cmd` or `Start-OpenCode-Chat.sh`)
+- An internet connection on first run, to install `app/` dependencies and build the
+  frontend
+- Windows, Linux or macOS for the double-click launcher (`Start OpenCode Chat.cmd` or
+  `Start-OpenCode-Chat.sh`)
 
 ## Project layout
 
@@ -87,7 +92,6 @@ app/                      ← frontend, local server, tests, tools, data and bui
   server/                 ← authenticated local proxy, relay management and tool registration
   server/mcp/             ← bundled local MCP tool hub (tools, libraries and registry)
   server/relays/          ← bundled relay templates
-  server/psiphon/         ← official Psiphon client binaries, signed server list and license
   data/                   ← model-limits.json and the generated tool catalog
   scripts/                ← build helpers (tool catalog generation)
   tests/                  ← smoke, MCP and end-to-end scripts
@@ -109,8 +113,8 @@ are not shipped to users.
 Download the archive for your platform from the
 [Releases](https://github.com/TSCSAM-DEV/opencode-chat/releases) page, extract it and run:
 
-- **Windows:** `opencode-chat-v1.15.0-windows.zip` → double-click `Start OpenCode Chat.cmd`
-- **Linux / macOS:** `opencode-chat-v1.15.0-linux.zip` → run `Start-OpenCode-Chat.sh`
+- **Windows:** `opencode-chat-v1.15.25-windows.zip` → double-click `Start OpenCode Chat.cmd`
+- **Linux / macOS:** `opencode-chat-v1.15.25-linux.zip` → run `Start-OpenCode-Chat.sh`
 
 The archives contain source only (no `node_modules`, `dist`, caches, screenshots or
 documentation) and keep the launcher and `app/` layout shown above. The Linux launcher is
@@ -132,8 +136,10 @@ npm run start
 # → http://127.0.0.1:5178
 ```
 
-The app opens with the project folder (the parent of `app/`) as its default workspace.
-Pass `--dir="D:\path\to\project"` to point new chats somewhere else.
+The app starts with **no project folder selected**: open the Projects dialog in the sidebar
+and add one or more folders. A folder becomes a project only when you add it, so the app's
+own source tree is never used as a workspace by accident. Pass `--dir="D:\path\to\project"`
+to start with a specific folder already active.
 
 ### 3. Development
 
@@ -225,8 +231,7 @@ browser  ──/oc/api/*──▶  app/server/server.mjs  ──(Authorization)�
 | `app/server/mcp/index.mjs` | Local stdio MCP entry point and lifecycle |
 | `app/server/mcp/tools/` | The 20 tool groups exposed to the model |
 | `app/server/mcp/lib/` | Shared filesystem, HTTP, browser, office, media, data and automation helpers |
-| `app/server/relay-manager.mjs` | Unified direct/cloud-relay/tunnel route pool, primary selection, rotation, failover and relay deployment |
-| `app/server/psiphon-manager.mjs` | Local tunnel clients, per-region SOCKS routes, exit learning, pre-connect region probes, renewal limits and persistence |
+| `app/server/relay-manager.mjs` | Unified direct/cloud-relay route pool, primary selection, rotation, failover and relay deployment |
 | `app/src/App.tsx` | State, live events, sending, permissions and slash commands |
 | `app/src/components/Composer.tsx` | Composer: slash menu, `@` mentions, image attachments and queue |
 | `app/src/components/ImageEditor.tsx` | Canvas annotation editor with point zoom, pan, touch gestures and export |
@@ -235,7 +240,6 @@ browser  ──/oc/api/*──▶  app/server/server.mjs  ──(Authorization)�
 | `app/src/components/LimitsPanel.tsx` | Model-limits tab, catalog comparison and apply action |
 | `app/src/components/CustomProviders.tsx` | Custom provider list, endpoint/API-format editor, model fetch and enable/disable |
 | `app/src/components/Relays.tsx` | Relay deployment, direct route card, primary route selector, rotation policy, testing and routing UI |
-| `app/src/components/PsiphonTunnelPanel.tsx` | Local tunnel region picker with pre-connect tests, per-region primary selection, routing mode, live exit status and tests |
 | `app/src/components/Update.tsx` | Engine update panel |
 | `app/src/components/Sidebar.tsx` | Sessions, workspace switching, versions and language toggle |
 | `app/src/lib/i18n.tsx` | Translation dictionary, provider and language persistence |
@@ -264,10 +268,7 @@ version, run `cd app && npm run build`. Full history: [`CHANGELOG.md`](CHANGELOG
   cross-platform where the underlying runtime allows it.
 - The SQLite tool needs Node.js 22.5+ (`node:sqlite`). On older Node versions it returns
   a clear version message; the other tools keep working.
-- The local tunnel route needs the bundled official client, so it is available on Windows
-  (x86/x64) and Linux x86-64 only; there is no Linux arm64 build. It also needs a direct
-  internet connection that can reach the tunnel network. See `app/THIRD_PARTY_NOTICES.md`
-  for the client's license and source.
+- No tunnel client is bundled: Psiphon and AgentRouter were removed from this project.
 
 ## Troubleshooting
 
@@ -286,9 +287,8 @@ version, run `cd app && npm run build`. Full history: [`CHANGELOG.md`](CHANGELOG
 
 [MIT](LICENSE) © TSCSAM
 
-The bundled Psiphon tunnel client binaries are third-party software under
-GPL-3.0; see [`app/THIRD_PARTY_NOTICES.md`](../app/THIRD_PARTY_NOTICES.md) and
-`app/server/psiphon/LICENSE`.
+No third-party executables are bundled; see
+[`app/THIRD_PARTY_NOTICES.md`](../app/THIRD_PARTY_NOTICES.md).
 
 ---
 
@@ -318,10 +318,8 @@ GPL-3.0; see [`app/THIRD_PARTY_NOTICES.md`](../app/THIRD_PARTY_NOTICES.md) and
 - پیوست تصویر با Ctrl+V، منشن فایل با `@` و کارت ابزارها با مجوز «همیشه اجازه بده»
 - ویرایشگر تصویر با زوم روی نقطهٔ دلخواه (چرخ ماوس، پینچ یا دکمه‌های +/−/Fit)،
   جابه‌جایی با ابزار دست یا نگه‌داشتن Space، و ذخیرهٔ نتیجه در چت
-- مدیریت رله‌های Vercel، Netlify و Cloudflare با جابه‌جایی خودکار روی خطای 429
-- استخر مسیر مشترک برای اتصال مستقیم، رله‌های ابری و تونل Psiphon؛ انتخاب مسیر اصلی (مستقیم، هر رله یا هر منطقهٔ تونل) و چرخش/جابه‌جایی خودکار بین هر سه
-- تونل محلی چندمنطقه‌ای با کلاینت رسمی Psiphon: هر منطقه پروکسی SOCKS و IP خروجی جداگانه دارد،
-  تست اتصال هر منطقه پیش از فعال‌سازی انجام می‌شود، هر منطقه را می‌توان به‌عنوان مسیر اصلی انتخاب کرد، آدرس‌های مصرف‌شده کنار گذاشته می‌شوند و هر منطقه حداکثر سه بار در ساعت آدرس تازه می‌گیرد
+- مدیریت رله‌های Vercel، Netlify و Railway با جابه‌جایی خودکار روی خطای 429
+- استخر مسیر مشترک برای اتصال مستقیم و رله‌های ابری؛ انتخاب مسیر اصلی و چرخش/جابه‌جایی خودکار
 - تنظیمات کامل `opencode.jsonc` و به‌روزرسانی موتور از npm
 - امنیت: توکن موتور هرگز به مرورگر نمی‌رسد؛ پروکسی محلی با allowlist، CSP و محدودیت حجم
 
@@ -330,6 +328,7 @@ GPL-3.0; see [`app/THIRD_PARTY_NOTICES.md`](../app/THIRD_PARTY_NOTICES.md) and
 - Node.js 20+ (برای ابزار SQLite، Node.js 22.5+ توصیه می‌شود)
 - موتور OpenCode: `npm install -g @opencode/cli`
 - مرورگر مدرن (برای تست‌های خودکار Chrome لازم است)
+- اتصال اینترنت در بار اول برای نصب وابستگی‌ها و بیلد
 
 ### ساختار پوشه‌ها
 
@@ -363,7 +362,9 @@ npm run start
 
 یا بستهٔ مخصوص سیستم خود را دانلود کنید و لانچر را اجرا کنید. در ویندوز فایل
 `Start OpenCode Chat.cmd` و در لینوکس و مک فایل `Start-OpenCode-Chat.sh` دابل‌کلیک
-می‌شود. بستهٔ ریلیز
+می‌شود. برنامه بدون پوشهٔ پروژه باز می‌شود؛ برای شروع کار، از دکمهٔ پروژه‌ها در نوار کناری
+پوشه‌های مورد نظر خود را اضافه کنید. پوشهٔ سورس برنامه هرگز به‌صورت خودکار پروژهٔ فعال
+نمی‌شود. بستهٔ ریلیز
 فقط سورس تمیز و سبک است (بدون `node_modules` و `dist`)؛ اولین اجرا فایل‌های مورد نیاز
 را داخل `app/` دانلود می‌کند، برنامه را بیلد می‌کند و موتور را در پس‌زمینه اجرا می‌کند.
 پس از آماده‌شدن برنامه، پنجرهٔ ترمینال خودکار بسته می‌شود. برای خاموش‌کردن کامل سرور و

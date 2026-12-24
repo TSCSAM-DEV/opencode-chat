@@ -1,0 +1,14 @@
+{
+  "name": "opencode-chat-relay",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "opencode-chat relay for container hosts (Railway) and manual installs",
+  "main": "node-service-relay.js",
+  "scripts": {
+    "start": "node node-service-relay.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

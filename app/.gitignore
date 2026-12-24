@@ -22,6 +22,7 @@ data/tool-state.json
 .env.*
 .npmrc
 data/custom-providers.json
+data/api-bridge.json
 
 # editor and OS files
 .idea/

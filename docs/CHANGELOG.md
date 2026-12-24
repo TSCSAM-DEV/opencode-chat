@@ -1,5 +1,638 @@
 # Changelog / تاریخچهٔ تغییرات
 
+## Unreleased — relay hosts, API bridge, About tab, two-step model picker, Psiphon and AgentRouter removed
+
+### Removed — v1.15.25
+
+- **The Vercel rewrite relay is gone.** It was a Vercel project holding only an external
+  rewrite to opencode.ai, with no Function in the path. It turned out to run on Vercel's
+  Fluid compute and to be heavily limited there, so the option was removed at the owner's
+  request. Gone with it: `relays/vercel-rewrite.mjs` and its doc, the deploy card
+  and region list, the server-side deploy, test, recycle and delete branches, four
+  translation keys and two style rules. `PLATFORMS` is Vercel, Netlify and Railway.
+  A relay list saved by an older version drops its `vercel-rewrite` and
+  `vercel-rewrite-test` entries on load, the same way leftover Cloudflare entries were
+  dropped, instead of keeping routes that can no longer be tested or deleted. The three
+  tests that used a rewrite relay as their subject now use a normal Vercel relay, and a
+  new test loads a mixed store and proves only living platforms survive (it fails on the
+  old filter).
+
+### Fixed — v1.15.24
+
+- **The relay Test uses the model the chat session actually uses.** The test used to
+  always send a synthetic `deepseek-v4.1-flash-free` probe, so a relay that chat serves
+  fine with the selected model and reasoning variant could report a 429 from a limit
+  on that fixed probe model. The test now reads the most recently updated engine
+  session's model, resolves its reasoning variant to the provider's `reasoning_effort`,
+  and sends that through the relay. The notice after a test names the model and variant
+  used, so the result is reproducible. Unit test added in `tests/relay-test.test.mjs`.
+- **The relay Test no longer borrows the chat path's spent-address list.** On a 429 the
+  chat path marks the exit address "spent" and asks the relay to avoid that address
+  (`x-relay-avoid`). The test inherited that list, so on a pool the chat had already used
+  up it could get the relay's "rotate" answer without the provider ever being asked —
+  reporting a limit the test itself never measured — and it also wrote its own findings
+  back into the chat path's book. The test now sends no `x-relay-avoid` and does not
+  write spent addresses: its verdict is that relay's real answer on that moment, a real
+  429 shows 429 and a healthy relay shows healthy. Five rotation tests were rewritten to
+  assert the isolation (no avoid header, no spent writes, truthful verdicts).
+
+### Fixed — v1.15.23
+
+- **A relay under test is no longer shown Ready before its result.** The user saw
+  every relay turn *Ready* first and then flip to 429: the test's reachability ping set
+  `status = "healthy"` and saved it, and the model call that follows answers seconds
+  later. A relay now reads *Testing…* from the moment its test starts until the model
+  has answered (a new `testing` status, written twice: once at the start, once with the
+  result), and the row shows the address the model call actually left from — during the
+  test the row keeps its previous address instead of changing as the ping and each
+  instance rotation report theirs. While a test (single or collective) runs the Relays
+  page refreshes every second, so *Testing…* is visible in real time; the chat header
+  counts relays under test neither healthy nor limited and says "Testing relays…" when
+  every relay is.
+- **A test that ends on the relay's own "address used up" answer is a limit, not an
+  error.** When every rotation was used up the last answer is the relay's 409
+  `x-relay-rotate` answer; the old code recorded `HTTP 409` as a model error. It now
+  reads `HTTP 429` with "Every address this relay could get is rate limited".
+- Tests: four new cases in `tests/relay-test-rotation.test.mjs` (22 total), each proven
+  to fail on the previous code. Verified live in the panel with a real test: the row read
+  `Testing…` for the whole run (the old code showed `HTTP 429`/the ping's address during
+  it) and the address changed only when the result arrived.
+
+### Fixed — v1.15.22
+
+- **The relay Test judges a relay the way chat uses it.** A relay is a function: the
+  test wakes a fresh instance, and the provider's free tier limits by exit address, so
+  one cold attempt could answer HTTP 429 while a chat request, which on a 429 moves to
+  another instance and tries again, was served by the same relay. The test used to stop at
+  that first 429 and show a working relay as limited. `probeRelayInference` now does what
+  the chat path does, on that one relay only: up to the configured number of rotations
+  (`relayRotations`, default 4), marking a 429 address as used up so the relay skips it.
+  The banner says how many instances were tried, and a relay is reported healthy only
+  when a model really answered. What belongs to the user's routing is not touched: the
+  primary route, cooldowns and statistics stay as they were. Proven live on the user's
+  own relays (Osaka: 3 and 5 instances tried, each address answering 429; Tokyo: 5).
+- **The relay's own "address used up, rotate" answer is followed, not reported as a
+  model error.** A fresh instance that lands on an address the panel already knows is
+  used up is answered by the relay itself (HTTP 409 with `x-relay-rotate`) without calling
+  the provider; the old test recorded that as "the model did not answer (HTTP 409)".
+- **A model call that times out is no longer shown as an unreachable relay.** The ping a
+  moment earlier proved the relay is reachable, so the relay now reads *Untested* with
+  "the model did not answer (no HTTP status)" instead of *Error*.
+- **A request the caller cancels is no longer counted against the relay.** Stop button,
+  closed tab or a client timeout makes the panel cancel its own upstream call; the chat
+  path recorded that as `unreachable: This operation was aborted`, and on a long request
+  that walked the pool a whole pool of healthy relays turned red. It also never settled:
+  it went on to recycle the relay and send again on a signal that was already aborted.
+  Now the cancelled request returns at once and the relay keeps its status. Found live:
+  15 of the user's 19 relays showed *Error* with that text while all of them answered.
+- Tests: `tests/relay-test-rotation.test.mjs` (16 cases, in `npm run test:relays`) with a
+  scripted function relay — a limited first instance that the next one answers, the avoid
+  list, the 409 rotate answer, the rotation limit, a non-429 upstream failure, a timeout,
+  an address kept as used up, routing/statistics untouched, a cancelled chat request.
+  Nine of them fail on the old one-shot test and the cancel case fails on the old chat path.
+- Not changed, reported as found: Vercel *Deployment Protection* answers the relay's URL
+  with a login page, so the relay code never runs and Test reports HTTP 401 "Protected
+  deployment". Three of the user's relays are in that state; they were deployed into a
+  Vercel team scope (their URLs carry the team suffix) while the sixteen working ones are
+  in the personal scope. And the used-up address book lives in memory only, so it is lost
+  on a panel restart.
+
+### Fixed — v1.15.21
+
+- **Vercel region list: replaced invalid `tpe1` (Taipei) with Vercel's real `yul1`
+  (Montreal).** Vercel has 19 compute regions (`vercel.com/docs/regions#region-list`)
+  and `tpe1` is not one of them, so any batch deploy that selected all regions failed on
+  that one entry with `Invalid region selector: "tpe1"`. `VERCEL_REGIONS` in the page
+  (used by both the normal Vercel relay and the rewrite relay) now lists Vercel's 19 real
+  regions with `yul1` (Canada — Montreal) in place of `tpe1`.
+- **Server-side Vercel region validation.** `deployVercel` and `deployVercelRewrite` in
+  `server/relay-manager.mjs` used to check only the shape of the region code (`^[a-z]{3}\d$`),
+  which let an invalid code travel all the way to Vercel before failing. An unknown code
+  is now refused locally before anything is uploaded, in English or Persian; an empty
+  region still defaults to Frankfurt (`fra1`). Added `tests/relay-deploy-region.test.mjs`
+  (8 tests, wired into `npm run test:relays`) and confirmed it fails on the old shape
+  check.
+
+### Changed — v1.15.20
+
+- **The Relays page is a dashboard now.** Same actions, new layout:
+  - **Header.** Back link, title, a one-line subtitle, the *Relay system* switch with its
+    On/Off state, and one primary button, *+ Deploy Relay*. Messages are slim bars with a
+    *Details* toggle; they are green for good news, amber for warnings and red for errors.
+  - **Health strip.** Total relays, Healthy/Ready, Rate-limited/Error and Active route.
+    Each card is also a filter for the pool.
+  - **Three tabs.** *Relay Pool* (the list), *Routing & Failover* (the settings, in cards
+    of at most 840px) and *Deploy Relay* (a 2×2 grid of provider cards with their
+    trade-offs and how many relays of each are deployed).
+  - **Pool rows.** One compact row per relay: tick box, status dot, name, region, provider,
+    egress IP in monospace, colour-coded ping (green under 300ms, amber under 1000ms, red
+    above), status badge and the actions (primary star, Test, on/off switch, more menu).
+    Clicking a row expands it to the full URL with a copy button, the full error and the
+    metadata. The direct connection is pinned on top. A toolbar offers search (name,
+    region, IP, URL), status pills, a provider filter, *Refresh* and *Test all*.
+  - **Bulk selection.** A bar appears only when something is ticked: select all matching,
+    enable or disable the selected relays, delete the selected ones. *Delete all relays*
+    moved to the toolbar's `…` menu and to a Danger zone card on the Routing tab.
+  - Every delete asks in an in-page dialog instead of the browser's `confirm()`.
+- **Fixed: "Clear limit" also disabled the relay.** The old button sent the opposite of
+  the relay's enabled flag together with the limit reset, so clearing the limit of a
+  running relay silently turned it off. Enabling and clearing are two actions now, and a
+  relay whose limit was cleared reads *Untested* instead of *Healthy* (it is healthy only
+  when a model answers through it).
+- **Fixed: the statistics table broke every relay name.** Beside the events card the
+  table was too narrow, so each name wrapped over three lines. It is full width now and
+  the events list sits under it.
+- **Persian.** Eight region names (Osaka, Taipei, Dublin, São Paulo, Cleveland, Washington,
+  Portland, San Francisco) and the ten token instructions of the deploy dialogs were
+  shown in English; all translated. Unused strings and 85 unused style rules of the old
+  layout were removed.
+- Checked in the panel in Persian and English: an 89-step browser audit of every action
+  (search, filters, selection, switches, primary route, test, menus, dialogs, copy,
+  routing settings, deploy cards, header switch, back link) with no page error, and the
+  collective test, the Clear-limit path and the message colours each proved separately.
+  No real relay was deleted and no setting was left changed.
+
+### Added — v1.15.19
+
+- **Collective relay test.** The pool bar has a *Test all relays* button. Every relay
+  gets the full test (reachability plus a real model call), three at a time; the button
+  shows "Testing x of y…" while it runs, and the summary reports how many relays are
+  healthy, how many are reachable but model-limited and how many failed, naming the ones
+  that are not healthy. The summary is a warning unless every relay is healthy. It
+  replaces the small *Test all* button in the card header, which tested one relay at a
+  time and only reported a count. Checked in the panel in Persian on the 18-relay pool
+  (18 relays in about 15 seconds).
+
+### Changed — v1.15.18
+
+- **The relay Test button runs a real model call.** The test used to check reachability
+  only — the model list through a rewrite relay, or the relay's own ping — and reported
+  "healthy" while every model call through that relay was rate limited. After the
+  reachability check the test now sends one real completion through that relay
+  (DeepSeek 4.1 Flash when the engine offers it, otherwise another DeepSeek or the
+  first OpenAI-compatible opencode model) and reports the answer. The relay is healthy,
+  and a limit on it is cleared, only when a model answered; a 429, 5xx or unreachable
+  model call fails the test and puts the provider's reason on the card and in the
+  banner. `npm run test:relays` now also runs `tests/relay-test.test.mjs` (6 tests with
+  a fake relay and provider). Verified live: the same rewrite relay that passed the old
+  test answered HTTP 429 from the model through the new one.
+
+### Added — v1.15.17
+
+- **Bulk relay deletion.** Relay cards in the pool have a tick box, and a bar above the
+  list offers Select all, a live selection count, *Delete selected (n)* and *Delete all
+  relays*. One request deletes several relays; each takes the single-delete path
+  (`deleteRelayById`): the deployed project, site or service is removed on the provider
+  first, and the relay leaves the list only after the provider agreed. They go one after
+  another, so a provider refusal keeps that one relay listed (and selected, for a retry)
+  while the rest are still deleted. The response reports every relay — deleted on its
+  platform, only removed from the list (no saved token), or failed with the provider's
+  reason — and the panel shows those counts. Both actions ask for a confirmation that
+  names the count and says the copy on the platform goes too. Deleting every relay
+  switches relay routing off. New route `POST /app/relays/delete-batch` (`{ ids }`) and
+  `npm run test:relays` (6 tests: temp relay store and a fake provider, so the real
+  relay list and cloud accounts are never touched). Checked in the panel in English and
+  Persian with every confirmation cancelled, and the route with an unknown id.
+
+### Added — v1.15.16
+
+- **The API bridge honours client `tools` (harness mode).** When an OpenAI or Anthropic
+  request carries `tools`, the bridge calls the OpenAI-compatible provider behind the
+  chosen model directly (base URL and key from the engine model row) and returns the
+  provider's `tool_calls` / `tool_use` blocks to the client, with
+  `finish_reason: "tool_calls"` / `stop_reason: "tool_use"`. The client runs its own
+  tools and sends the results back; `tool_use` becomes assistant `tool_calls`,
+  `tool_result` becomes `role: "tool"`, and system prompts, `tools` and `tool_choice`
+  are translated for the provider. A request without `tools` keeps agent mode (the
+  engine runs its own loop and returns the final answer). Models whose provider is not
+  OpenAI-compatible chat (responses-API packages) answer with `400 tools_not_supported`
+  instead of silently dropping tools. Verified with `npm run test:harness` (fake
+  provider, both protocols, streaming and non-stream, tool-result follow-ups) and live
+  through the panel API (harness dispatch on both endpoints, 400 for non-callable
+  models, direct provider errors surfaced unchanged). Harness mode follows the relay
+  routing: while a relay is active the engine model rows point at the panel's relay
+  gateway, so the direct provider call goes through it like an engine request.
+- New module `server/api-harness.mjs` (request conversion, direct provider call,
+  streamed tool-call aggregation) and `npm run test:harness` (14 tests with a fake
+  provider: no network, no quota).
+
+### Fixed — v1.15.16
+
+- **A streaming harness request reports an early provider failure with the provider's
+  real HTTP status.** A `stream: true` request used to commit a 200 SSE response before
+  the provider had answered, so a rejection (429 free usage, 401, 5xx) arrived as an
+  error event inside a successful stream and the client's own retry logic never saw it.
+  The response is now committed when the provider accepts the request; a rejection
+  inside a 15 s grace window answers with the real status and a JSON error on both
+  protocols. Past the window the stream is committed anyway (heartbeats, in-band error),
+  so a slow provider never leaves the client without bytes. Verified live through the
+  panel API: both protocols answered HTTP 429 with the JSON error body.
+
+### Added — v1.15.15
+
+- **Skills can be attached to API requests.** `skills` / `skillIds` on an OpenAI or
+  Anthropic request body (ids like `opencode`, `report`, `browser`, or `{ id }` objects) are
+  passed to the engine prompt as `PromptInput.SkillAttachment`, the same way the panel's
+  skill chips work. Verified live: the engine records the skill content on the user message.
+- MCP servers configured in Settings → MCP servers stay engine-global, so their custom
+  tools are already usable by API sessions.
+- Note: at that point harness-side `tools` sent in the request body were still not
+  honoured (the engine has no per-prompt tool registration). Harness mode added in
+  v1.15.16 implements standard function calling.
+
+### Fixed — v1.15.14
+
+- **The API bridge no longer forwards the engine's internal tool calls.** On a tool-using
+  question the engine's own agent loop (files, shell, ...) emitted `session.tool.*`
+  events, which the bridge forwarded to the API client as `tool_calls` and ended with
+  `finish_reason: "tool_calls"`. Clients then tried to call a tool they did not have and
+  retried in a loop — the same answer repeated and never stopping. Tool events are now
+  swallowed; text/reasoning blocks are keyed per `assistantMessageID` so multi-step turns
+  do not collide; answers end with `finish_reason: "stop"` (`end_turn` in Anthropic) and no
+  `tool_use` block is sent.
+- **The bridge reads the final answer from the newest assistant message.** The engine's
+  `/api/session/{id}/message` list is newest-first (idle, final assistant, tool-call
+  assistant, user). The helpers took the last array element, which on a tool-using turn is
+  the tool-call message — the non-stream reply was empty with a bogus `tool_calls`. They
+  now pick the assistant message with the largest `time.created`.
+
+### Fixed — v1.15.13
+
+- **The API bridge ignored the requested agent too.** The engine ignores `agent` in a
+  prompt body the same way it ignores `model`; the bridge now calls
+  `POST /api/session/{id}/agent` before prompting. `reasoning_effort` (low/medium/high) is
+  mapped to the model's engine variant when one exists.
+- **API model names match the chat picker.** The API / Connect **Test model** dropdown
+  shows `DeepSeek V4.1 Flash 1214 Free — opencode/deepseek-v4.1-flash-free` instead of the
+  bare id; `/v1/models` carries the same display name in `name`. Requests may use the
+  display name, the full id, the bare id, or a `:variant` suffix.
+
+### Fixed — v1.15.12
+
+- **The API bridge ignored the requested model.** `runCompletion` passed the model in the
+  engine's prompt body, but the engine ignores that and answers with the session's own
+  model (its default, `big-pickle`). The bridge now calls
+  `POST /api/session/{id}/model` right after creating the session, so the requested model
+  (e.g. `deepseek-v4.1-flash-free`) really answers. Verified live: the response `model` is
+  now `opencode/deepseek-v4.1-flash-free`, not `opencode/big-pickle`.
+- **Model lookup accepts more forms.** `resolveModel` now matches the full id
+  (`opencode/deepseek-v4.1-flash-free`), the bare id (`deepseek-v4.1-flash-free`), the
+  display name (`DeepSeek V4.1 Flash 1214 Free`) and a `:variant` suffix
+  (`opencode/deepseek-v4.1-flash-free:max`); `/v1/models` lists each model's reasoning
+  variants (`low`/`high`/`max`).
+
+### Removed — v1.15.11
+
+- **The Cloudflare relay is removed from the project.** A Worker relay reached opencode.ai
+  (200 models, streamed) but every location exits from the same shared Cloudflare address
+  that opencode.ai sees, and the free quota is not per-IP, so it was not useful for OpenCode
+  traffic. Removed: the `Deploy on Cloudflare` card and deploy dialog (account ID, region
+  grid), `CLOUDFLARE_REGIONS`, `deployCloudflare`, the Cloudflare delete branch, the
+  `canCarryTarget` exclusion, `app/server/relays/cloudflare-worker.js`, the related CSS and
+  i18n keys. `PLATFORMS` is now Vercel, Vercel rewrite, Netlify and Railway. Existing
+  `relays.json` files drop any leftover Cloudflare entries on load; a deploy request for
+  `cloudflare` is refused with the new platform list.
+
+### Changed — v1.15.10
+
+- **The General tab no longer shows the compact API bridge block.** The `ApiBridge` component
+  was removed; the API / Connect tab is the single place for the switch, URLs, key and
+  snippets.
+- **Anthropic Base URL is the origin, not `/v1`.** OpenAI SDKs append `/chat/completions`
+  (so the OpenAI base ends in `/v1`); Anthropic SDKs append `/v1/messages` themselves, so
+  `ANTHROPIC_BASE_URL` is `http://127.0.0.1:5178`. The Claude Code snippet was updated to
+  match; the endpoint itself was unchanged and verified with a live call through the origin.
+
+### Fixed — v1.15.9
+
+- **A finished reply no longer leaves the composer stuck on "Writing the response…".**
+  - `session.execution.succeeded` / `failed` / `interrupted` now clear `busy` directly in
+    `handleEvent` (not only through the 50 ms reducer batch), so a lost event or a message
+    snapshot in flight can no longer leave the Stop button showing after the reply.
+  - The 4-second `/api/session/active` poll now runs while the tab is hidden too, and a
+    stale "running" answer is ignored: a `runGeneration` counter changes on every run
+    start/end, and `lastTerminalEventAt` blocks a flip back to busy within 5 s of a
+    terminal event. A late `session.status: busy` event is guarded the same way.
+
+### Added — v1.15.8
+
+- **API bridge core rewritten as a harness-agnostic SSE formatter** (`server/sse-format.mjs`):
+  a block state machine (one reasoning/text/tool block open at a time, stable `id`/`model`/
+  `tool_call_id` per response, no contradictory `content: ""` on reasoning chunks, tool
+  arguments streamed once as valid JSON, exactly one `finish_reason` + usage + `[DONE]`),
+  40 ms micro-chunk buffering flushed at block change, and error translation (`429` /
+  `FreeUsageLimitError` / auth / timeout / 5xx).
+- **New endpoints:** `POST /v1/messages` (Anthropic Messages, stream and non-stream, full
+  `message_start` → `content_block_start`/`delta`/`stop` → `message_delta` →
+  `message_stop`), `GET /health` (panel/engine version, relay state, uptime). Auth accepts
+  both `Authorization: Bearer …` and `x-api-key`; CORS + `OPTIONS` answered; 50 MB body
+  limit; SSE heartbeat every 15 s.
+- **Streaming is fed by the engine event stream** (`/api/event`) with reasoning/text/tool
+  blocks in order; client abort closes the upstream stream and interrupts the session.
+- **Settings → API / Connect tab:** both Base URLs, API key copy, live **Test connection**,
+  and snippets for ZCode, Claude Code, Cursor/Cline, Open WebUI and cURL.
+- **Tests:** `tests/sse-format.test.mjs` (11 cases) and `tests/bridge.test.mjs` (5 cases,
+  fake engine over real HTTP).
+
+### Changed — v1.15.8
+
+- **Harness file safety:** atomic writes for `writeTextFile`, `writeBinaryFile`, `writeJson`
+  and `files.edit`; `files.search` / `files.edit` reject an invalid regex with a clean error.
+- **Relay gateway abort:** `forwardViaRelays` accepts an AbortSignal, wired from the
+  gateway handler so a dropped client cancels the upstream request.
+- **Bind address:** `OPENCODE_CHAT_HOST` (default `127.0.0.1`) lets the panel listen on
+  another interface; `hostAllowed` accepts that address.
+
+### Changed
+
+- **The Vercel rewrite deploy dialog is a multi-region grid again.** The single dropdown
+  added in v1.15.6 was slow to use, so the dialog is back to the same 19-region checkbox
+  list as the normal Vercel relay: tick any number of regions, **Select all (19)**,
+  **Regions without a relay**, **Clear**, and a **Has relay** marker on regions that already
+  have a rewrite project. One press of Deploy creates the selected regions one after
+  another, with the batch progress list and the **Stop after this item** button, so
+  choosing all 19 regions deploys all 19.
+- **Batch deploys give each region its own project name.** A batch deploy used to send the
+  same name for every region, so Vercel put every region into one project and later
+  regions collided. A batch deploy now sends the name prefix and the server appends the
+  region code plus a short random tail (`opencode-rewrite-cdg1-7459`), so each region is
+  its own project and a repeat run does not collide with the last one. A single deploy
+  still uses the exact name you typed. This applies to the normal Vercel relay and the
+  Vercel rewrite relay.
+
+### Added
+
+- **The Vercel rewrite relay is a real relay now.** It was an isolated experiment
+  (`vercel-rewrite-test`) excluded from routing; it is now the `vercel-rewrite` platform:
+  in the relay pool, selectable as the primary route, part of failover, deleted on Vercel
+  when deleted here, and reporting its exit address in the pool. Entries written by the old
+  build are migrated to the new platform id on load.
+  - Measured on a real Vercel Hobby account on 2026-12-16: `/inference/v1/models` answers
+    `200` with `165,871` bytes, streamed in 15 chunks over about 150 ms; the deployment has
+    zero Functions and the response carries `server-timing: gateway;dur=0, total;dur=0`;
+    opencode.ai's own `429 FreeUsageLimitError` body came back through the rewrite, so its
+    TLS check accepts this path.
+  - Only CDN Requests and Fast Data Transfer are metered; Fast Origin Transfer stays at zero,
+    which is the 10 GB Hobby cap that paused the normal Vercel relay.
+  - The exit address opencode.ai sees is a Vercel egress address near the edge that received
+    the request, not the deployment region: `fra1` and `iad1` projects both exited from the
+    same Oregon pool (three AWS addresses seen, changing request to request). Called from a
+    Railway relay in Virginia the exit was Virginia; from one in San Jose it was San Jose.
+    The dialog still allows deploying several regions in one run, with a note that they may
+    share one egress pool.
+  - `canCarryTarget` allows it only for `opencode.ai`; `canRotateRelay` is false and
+    `recycleRelayById` refuses with an explanation; the Rotate button is not shown.
+  - The Test button reads the exit address from opencode.ai's own `/cdn-cgi/trace` (no ping
+    exists — there is no code running).
+  - The experimental modal and its `vercel-rewrite-test` card are gone; the deploy flow is
+    the normal deploy dialog with a `Deploy on Vercel (rewrite)` card.
+- **The rewrite-test relay is removed on Vercel when deleted.** `removeDeployedRelay` treated
+  every `TEST_PLATFORMS` entry as "not a deployed relay", but the external-rewrite experiment
+  creates a real Vercel project, so deleting it in the panel left the project running on
+  Vercel. The rewrite test now stores its deployment name as `projectName` and is deleted
+  through the same `DELETE /v9/projects/{name}` call as the normal Vercel relay, using the
+  Vercel token.
+- **Netlify is documented as a backup, with its limits measured.** The card badge now reads
+  `Backup • one region, buffered` and the deploy dialog states the three limits instead of
+  calling it "compatible with everything".
+  - **Buffered.** The relay collects the whole upstream body (`Buffer.concat`) and returns it
+    in one piece. Measured locally by running the real `relays/netlify-relay.js` behind a
+    small harness and proxying a six-second drip: all 20 bytes arrived in the same
+    millisecond, so there is no progressive delivery.
+  - **Streaming is not reachable on the API path.** Netlify streams only for a function that
+    returns a `Response` with a `ReadableStream` body, which needs the modern runtime. The
+    file-digest upload (`PUT /deploys/{id}/functions/{name}?runtime=js`) produces a Lambda
+    compatibility function (`provider: aws_lambda`) that only understands `exports.handler`:
+    every ESM layout tried against a real account answered `502`, including a plain
+    `new Response("ok")` with no streaming at all. A whole-site zip that would go through
+    post-processing did not register the function, and a `"draft": true` deploy stayed in
+    `uploading`. Streaming was therefore not delivered, and the UI says so.
+  - **One region.** Functions run in `cmh` (US East, Ohio). `config.region` is documented as
+    Pro and Enterprise only, and even then a function runs in exactly one region, so several
+    exits cannot be had from this platform.
+  - **No ping, no rotation.** The function has no `x-relay-control` handler, so the panel
+    cannot read its exit IP and does not offer the rotate button.
+  - Verified working: 164,543 bytes forwarded from opencode.ai with HTTP 200, 401 for a wrong
+    key, and `127.0.0.1` / `localhost` refused as targets.
+  - All eleven test sites were deleted; the account is back to zero sites.
+- **Deleting a relay deletes it on the provider.** Delete used to drop the entry from the
+  panel only, leaving the Worker, Netlify site, Vercel project or Railway service running
+  and still counting against the account. It now calls the platform first.
+  - Cloudflare: `DELETE /accounts/{id}/workers/scripts/{name}`. Netlify: the site.
+    Vercel: the project the deployment belongs to (the deployment name is now stored as
+    `projectName`). Railway: `serviceDelete` through GraphQL.
+  - The platform credential is stored per relay (`apiToken`) as well as in `savedTokens`,
+    because with "remember" off there used to be no way to authenticate a later delete —
+    the Worker became unreachable and could never be removed from the panel. The store lives
+    in the user's own config directory, never in the repo.
+  - A refusal (expired token, wrong account) removes nothing and keeps the relay with the
+    provider's message, so a failed delete is retryable rather than orphaning a billed
+    resource. A 404 counts as success, since the resource is already gone.
+  - The confirmation dialog and the result notice both say whether the platform copy was
+    removed, and name the reason when it was not.
+  - Proven on a real account: deploy → delete → the Worker answered 404 from the Cloudflare
+    API and the account was back to its original two Workers; with "remember" off the delete
+    still worked; with a broken credential the delete was refused and the relay stayed.
+- **Cloudflare relays can pick their exit country.** A Worker runs wherever the caller is,
+  so before this every Cloudflare relay reported one address. Cloudflare accepts a
+  `placement` hint in the deploy metadata that pins the Worker to a cloud region, and that
+  is what moves the address a provider sees.
+  - 34 locations, in `CLOUDFLARE_REGIONS` on both sides: AWS (18), GCP (9) and Azure (7).
+    Each was deployed on a real account and its exit country read back from a destination
+    outside Cloudflare's network, so the label matches reality. The UAE, Bahrain and Qatar
+    hints are deliberately absent: all three exit from Mumbai.
+  - The dialog shows the list as a checkbox grid like Railway and Vercel, and one press of
+    Deploy creates one Worker per ticked location. Names are `<stem>-<short region>-<6 hex>`
+    so two deployments never collide and stay readable in the dashboard.
+  - The server rejects a region it does not recognise before touching the API, and
+    Cloudflare itself answers `unsupported Cloud Region` for anything unknown, so the list
+    cannot drift silently.
+  - The Worker's ping now reports its address through an external echo (ip-api, then
+    httpbin) instead of `cloudflare.com/cdn-cgi/trace`. Cloudflare-to-Cloudflare traffic
+    never leaves the network, so the old probe reported one shared edge address no matter
+    where the Worker was placed.
+  - Verified end to end: three locations deployed through the real server code, Cloudflare
+    stored `placement.target[0].region` for each, the exit addresses resolved to US, SG and
+    NL, and all three forwarded 164 KB from opencode.ai with HTTP 200.
+  - **Known limit, documented in the UI:** placement moves the exit only for destinations
+    outside Cloudflare. A provider that is itself on Cloudflare (opencode.ai is) sees the
+    same address in every region.
+- **A container relay host: Railway.** Vercel runs a relay as
+  a serverless function and throws the instance away; Railway runs a container that stays
+  up, so it gets a different path built on the same relay contract.
+  - The relay is a new `app/server/relays/node-service-relay.js`: a small always-on Node
+    server that reads `PORT`, streams the answer through, and reports
+    `x-relay-runtime` / `x-relay-instance` / `x-relay-egress` like the Bun relay does. It
+    sets Bun's cipher list on the outbound `node:https` call, so OpenCode Free accepts it.
+  - **Railway** is created through GraphQL (project, service, domain) and the relay is
+    uploaded as a gzipped tar to the same REST endpoint the Railway CLI uses, so no git
+    repository is needed. Both token types work: a workspace token (`rlwy_wksp_…`) is
+    already scoped so no workspace is named, and an account token (`rlwy_acct_…`) needs a
+    workspace id, which is read from `me` — the query that answers "Not Authorized" for a
+    workspace token, so it is only attempted when no id was supplied.
+  - **Railway falls back to an existing project.** The free plan caps projects (two in
+    practice) and refuses `projectCreate` with "resource provision limit exceeded", so a
+    fresh workspace at the cap could not deploy at all. The order is now: the project the
+    caller named, then a tagged one, then any existing project (tagged for next time), and
+    only then create one. Verified from a clean, fully capped workspace: a two-region batch
+    created both services inside the existing project, and each relay reported its own
+    country (`US`, `NL`).
+  - **The panel says when it is running stale code.** `__config` now reports `staleCode`
+    when `relay-manager.mjs` on disk is newer than the running process, and the Relays page
+    shows a banner asking for a restart. A panel started before an edit keeps the old module
+    in memory, which made a fixed bug look unfixed twice during this work.
+  - **The banner can restart the panel itself.** The old `Update` button only re-read the
+    relay state, so the banner never went away. It is now `Refresh`, and the banner carries
+    a `Restart panel` button that posts `/app/panel/restart`: the server closes its
+    listener, spawns `tools/restart-panel.mjs` detached, and exits. The helper waits for the
+    old PID, stops the old engine watchdog (it would otherwise kill the engine the moment
+    the old PID disappeared), starts `server.mjs` again on the same port and directory, and
+    the page reloads itself once `/__ping` answers. The OpenCode engine is never touched, so
+    no session is lost.
+  - **Railway relays share one project, with nothing to type.** The free plan limits how
+    many projects a workspace may own, so a relay is one service inside a shared project:
+    the project is found by a tag this panel writes into its description
+    (`opencode-chat-relay-pool`) and only a service is added, which is what makes a pool of
+    several regional relays possible at all. No name is asked for, and the project is not
+    found by a fixed name either — two different people deploying the same public release
+    would collide on one. The service name carries the region (`relay-sin`), so services
+    stay distinguishable inside the project.
+  - **Railway regions are multi-select, like Vercel.** The five regions are a checkbox grid
+    with Select all / Clear and a count, and one press of Deploy walks them in order,
+    creating one relay service per region in the shared project, with a per-region progress
+    list and a Stop button. Verified: selecting Amsterdam and Singapore in one batch created
+    both services in the same project and each reported its own country (`NL`, `SG`).
+  - **Railway region is selectable** (US East, US West ×2, Amsterdam, Singapore). The
+    service is moved with `serviceInstanceUpdate` and a `multiRegionConfig` object. The
+    plain `region` field is accepted and answers `true` but is never applied, and
+    `serviceInstance.region` stays `null` even when the move worked — so the only reliable
+    check is the deployed egress address. Verified: deploying with `ams` produced an exit in
+    Amsterdam (`ipinfo.io` country `NL`) and `sin` produced Singapore. Multi-region (several
+    regions in one service) is a Pro-plan feature; the free plan allows one region.
+  - **Fixed a silent project-reuse failure.** The project lookup query declared a variable
+    it never used, and GraphQL rejects that outright ("Variable `$workspaceId` is never
+    used"), so the lookup always failed, every deploy tried to create a new project, and
+    Railway answered "You are creating projects too quickly" or "Free plan resource
+    provision limit exceeded". The query declares no variables now, and a refused
+    `serviceCreate` names the project and says to delete an old relay service first.
+  - Rotation on the container host restarts the service through the platform's own API and
+    falls back to letting the process exit, which the host treats as a crash worth
+    restarting. `Rotate container IP` is offered for it like it is for Vercel.
+  - `app/server/relays/` gained `Dockerfile` and `package.json` for the container image.
+- **About tab.** Settings now ends with an `About` tab showing the developer links
+  (Telegram, YouTube, GitHub, website), the panel and engine versions, and the MIT licence
+  line. Icons are inline SVG, so the tab needs no network request and the CSP stays as is.
+- **API bridge (OpenAI compatible).** A compact block in Settings → General turns on a
+  local OpenAI-compatible endpoint so another harness (Cline, Continue, a script) can use
+  the models that are already configured in the panel. It shows the base link
+  (`http://127.0.0.1:<port>/v1`), the bearer token, a copy button for each, a `New key`
+  button and an on/off switch.
+  - `GET /v1/models` returns the engine's models in OpenAI shape.
+  - `POST /v1/chat/completions` accepts `messages`, an optional `model` (either
+    `provider/model` or the bare model id) and `stream: true` for SSE.
+  - The token is generated on first start, stored in `app/data/api-bridge.json`
+    (git-ignored and excluded from release archives) and compared in constant time.
+  - The bridge is off until switched on; while off every request answers 503. It listens
+    on loopback only, still enforces the Host allowlist, and runs each request as one
+    engine session that is deleted afterwards, so provider keys never leave the machine.
+  - When the engine ends a turn with an error instead of text (a spent free quota, a
+    provider that refused the key, an unreachable model) the bridge now reports that error
+    with its own status, type and code — `429 rate_limit_error` for a spent quota — instead
+    of answering 200 with an empty message.
+- **Vercel relay test (external rewrite) — experimental.** A separate entry, labelled as a
+  test and never used for live traffic, that deploys a Vercel project whose `vercel.json` is
+  nothing but an external rewrite to OpenCode. The normal Vercel relay is a Function, and
+  Vercel meters "data sent between the CDN and Vercel Functions" as Fast Origin Transfer on
+  both input and output — 10 GB on Hobby, which a chat relay exhausts in days. An external
+  rewrite is proxied by the CDN/router with no Function in the path, so the answer does not
+  pass through compute.
+  - It has no control channel: no ping, no instance id, no egress report, and no way to
+    rotate the exit address on a 429 (rotation would only work between several such
+    projects). It is therefore excluded from request routing, from the primary-route picker
+    and from rotation, and `Test` on it runs a probe instead of a ping.
+  - `app/server/relays/VERCEL-REWRITE-TEST.md` records the rationale, how to measure it and
+    the exact list of edits needed to remove it in one piece.
+
+### Fixed
+
+- **Railway relay and project names are random, and no longer collide.** The batch sent
+  `opencode-relay-iad` and the server appended the region again, so the second deploy of a
+  region failed with "A service named … already exists". Now the client sends only the
+  stem, the server builds `<stem>-<region>-<6 hex>`, and a new project is named
+  `opencode-relay-<8 hex>`. Railway derives the public domain from the service name, so
+  every relay URL is random too. Verified: six calls to each helper produce six distinct
+  names and no name contains the region twice.
+- **A daily limit is no longer reported as a plan cap.** Railway also caps new accounts at
+  25 services per day; the error now names both limits and says to delete an old relay or
+  wait for the daily reset.
+
+- **Thirteen strings fell back to English in Persian mode**, and one was mojibake. The
+  Relays page (title, empty state, routing policy, "Healthy routes"), the update fallback
+  (`Loading updateâ?▌` → `Loading update…`) and `Project name (optional)` had no Persian
+  translation. All are translated now; a check over every `t("…")` call in the UI reports
+  zero missing keys.
+- **Nineteen translation keys left over from removed features** were deleted with them.
+
+- **Railway's deploy dialog no longer says "Vercel".** The batch row read "Building and
+  testing on Vercel…" and the button "Deploy N relays to Vercel automatically" even when
+  deploying to Railway, because both strings were hard-coded. They now take the platform
+  name, and the page description lists Railway alongside the other hosts.
+
+### Removed
+
+- **The Leapcell card and the "add an already deployed relay" card are gone.** Leapcell
+  stopped accepting new sign-ups, so its guided manual setup could not be used by a new
+  user, and a card that only explains why it cannot work is noise. The manual URL form is
+  gone too: it asked for a relay URL and access key that only the panel itself could have
+  produced, so it duplicated the deploy buttons. Removed with them: `leapcellBundle`,
+  `leapcellZip`, `addCustomRelay`, the `/app/relays/leapcell`, `.../bundle.zip` and
+  `/app/relays/add` routes, both modals, both cards, the saved `leapcellToken`, their CSS
+  and 29 translation keys. The Relays page now offers exactly Vercel, Netlify, Cloudflare,
+  Railway and the rewrite test.
+- **Comments removed from the source.** Full-line comments were stripped from the relay,
+  server and relay-manager files so the code reads as plain code; Persian comments from the
+  original author and functional directives (`eslint-disable`, `@ts-*`) were kept, and the
+  remaining code is byte-identical apart from comments.
+
+- **Render and Zeabur are no longer relay hosts.** Render refuses service creation through
+  its API with HTTP 402 until a payment method is added, even on the free plan, so a
+  one-click deploy cannot work for a user without a card. Zeabur stops accepting new
+  sign-ups and is shutting down on 2026-12-31. Both deployers, their cards, help text,
+  region list, saved-token slots and CSS are gone; Railway is the remaining container host
+
+- **The local Psiphon tunnel route is gone.** `psiphon-manager.mjs`, the bundled client
+  binaries and server list in `app/server/psiphon/`, `PsiphonTunnelPanel.tsx`,
+  `styles/tunnel.css`, every `/app/relays/psiphon/*` endpoint, the `psiphon:` route ids and
+  all tunnel wording in the UI, README and documentation were deleted. The relay pool now
+  contains only the direct connection and the cloud relays (Vercel, Netlify, Cloudflare,
+  Railway).
+- **The AgentRouter provider preset is gone.** It was removed from the relay provider list,
+  the default provider URL map, the engine routing sync and the model-limits catalog.
+  Any provider configured manually under that name keeps working.
+
+### Changed
+
+- **The app's own folder is no longer a default project.** The launchers used to pass their
+  own directory as `--dir`, so a fresh install opened `opencode-chat` itself as the active
+  project. No workspace is passed now: the panel starts with no project selected, the
+  Projects dialog shows an empty list, and the folder picker opens in the home folder. A
+  folder becomes a project only when the user adds it. An explicit `--dir` (or a folder
+  dropped on the launcher) still works.
+- **The model picker is two steps: provider first, then that provider's models.** The old
+  popup listed every model of every provider in one long, flat scroll. It now opens on a
+  short provider list with a model count per provider, and clicking a provider shows only
+  its models behind a back button. The provider of the current model is listed first and
+  marked with a check. Typing searches providers on the first step and also matches model
+  names (the matching provider appears with its hit count); inside a provider the same box
+  filters that provider's models. `Escape` steps back one level before closing, and the
+  arrows flip in RTL.
+- **The relay source viewer is gone.** The Relays page no longer has a
+  "Relay source code for manual deployment" section with the three relay scripts; the
+  deploy buttons are the way to put a relay in place, and the source files stay in the
+  repository for anyone who wants them.
+- The app no longer ships any third-party executable, so `app/THIRD_PARTY_NOTICES.md` no
+  longer carries the GPL-3.0 Psiphon notice.
+
 ## v1.15.0 — 2026-12-03
 
 ### Added
@@ -27,8 +660,6 @@
   `opencode-ai` package.
 - Chrome discovery in the system and catalog tools, and in every bundled test, includes the
   Linux and macOS paths instead of hard-coding a Windows executable path.
-- The bundled Psiphon client is marked executable automatically on Linux before the first
-  start, instead of failing with a "not executable" error.
 - The git tool error no longer names "Git for Windows" on other platforms.
 
 ## v1.14.1 — 2026-11-14

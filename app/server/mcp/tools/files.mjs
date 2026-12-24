@@ -139,14 +139,27 @@ export const filesTool = {
             const replacement = String(args.replacement ?? "")
             let after
             if (args.regex) {
-              const re = new RegExp(needle, args.all ? "g" : "")
+              let re
+              try {
+                re = new RegExp(needle, args.all ? "g" : "")
+              } catch (error) {
+                throw new ToolError(`invalid regular expression: ${error?.message ?? error}`, "BAD_PATTERN")
+              }
               if (!re.test(before)) throw new ToolError("pattern not found", "NOT_FOUND")
               after = before.replace(re, replacement)
             } else {
               if (!before.includes(needle)) throw new ToolError("text not found", "NOT_FOUND")
               after = args.all ? before.split(needle).join(replacement) : before.replace(needle, replacement)
             }
-            await fsp.writeFile(target, after, "utf8")
+            // Atomic replace: a crash mid-write must not truncate the file.
+            const tmp = `${target}.tmp-${process.pid}-${Date.now()}`
+            try {
+              await fsp.writeFile(tmp, after, "utf8")
+              await fsp.rename(tmp, target)
+            } catch (error) {
+              await fsp.unlink(tmp).catch(() => {})
+              throw error
+            }
             return jsonResult({ path: target, changed: lineDiff(before, after), bytes: Buffer.byteLength(after) })
           }
           if (action === "delete") {
